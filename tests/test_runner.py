@@ -66,13 +66,13 @@ def make_attachment(tmp_path, name="resume.pdf"):
 
 
 def stage_one(conn, tmp_path, recipient="jane@acme.com", persona="recruiter", cadence=None,
-              latex_enabled=True, attachment_path=None):
+              attachment_path=None):
     cadence = cadence if cadence is not None else [2, 3, 5]
     return stage_recipient(
         conn, campaign="c", recipient=recipient, persona=persona, cadence=cadence,
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"][:len(cadence)],
         attachment_path=attachment_path or make_attachment(tmp_path, f"{recipient}.pdf"),
-        attachment_name="r.pdf", latex_enabled=latex_enabled, workdir_root=tmp_path / "workdir",
+        attachment_name="r.pdf", workdir_root=tmp_path / "workdir",
     )
 
 
@@ -185,13 +185,13 @@ def test_drain_default_log_fn_is_print(conn, tmp_path, capsys):
 # --- static campaign attachments ---------------------------------------
 
 def test_drain_static_campaign_attaches_from_shared_source_not_a_workdir_copy(conn, tmp_path):
-    # Static (latex_enabled=False) campaigns never get a per-recipient PDF
+    # Campaigns never get a per-recipient PDF
     # copy — the runner must read attachment bytes straight from the shared
     # campaigns/<name>/<attachment_file> path recorded in the manifest.
     gc = make_global_config(tmp_path)
     shared_resume = make_attachment(tmp_path, "shared_campaign_resume.pdf")
     shared_resume.write_bytes(b"%PDF-the-one-true-resume")
-    stage_one(conn, tmp_path, latex_enabled=False, attachment_path=shared_resume)
+    stage_one(conn, tmp_path, attachment_path=shared_resume)
 
     captured = {}
 
@@ -213,23 +213,21 @@ def test_drain_static_campaign_attaches_from_shared_source_not_a_workdir_copy(co
     assert len(events) == 1  # still recorded per recipient in the event log
 
 
-def test_drain_falls_back_to_workdir_copy_when_attachment_source_is_absent(conn, tmp_path):
-    # Backward compatibility: a staged.json written before attachment_source
-    # existed has no such key. load_manifest().get() must fall back to the
-    # old workdir/attachment_name read path rather than crashing.
+def test_drain_fails_loud_for_a_legacy_manifest_without_attachment_source(conn, tmp_path):
+    # A staged.json from the removed per-recipient compiled path has an
+    # attachment_name but no attachment_source: that recipient gets send_failed.
     gc = make_global_config(tmp_path)
-    workdir = stage_one(conn, tmp_path, latex_enabled=True)
+    workdir = stage_one(conn, tmp_path)
     manifest_path = workdir / "staged.json"
     manifest = json.loads(manifest_path.read_text())
-    del manifest["attachment_source"]  # simulate a pre-existing, older manifest
+    manifest["attachment_source"] = None
     manifest_path.write_text(json.dumps(manifest))
 
     send_fn, calls = fake_smtp()
     result = drain(conn, gc, SMTP, sleep_fn=lambda s: None, workdir_root=tmp_path / "workdir",
                     send_message_fn=send_fn)
 
-    assert result.sent == 1
-    assert calls["send"] == 1
+    assert (result.sent, result.failed, calls["send"]) == (0, 1, 0)
 
 
 def test_drain_static_campaign_missing_shared_source_fails_only_that_recipient(conn, tmp_path):
@@ -238,9 +236,9 @@ def test_drain_static_campaign_missing_shared_source_fails_only_that_recipient(c
     # whole drain or affect any other recipient in the batch.
     gc = make_global_config(tmp_path)
     shared_resume = make_attachment(tmp_path, "shared_campaign_resume.pdf")
-    stage_one(conn, tmp_path, recipient="broken@acme.com", latex_enabled=False,
+    stage_one(conn, tmp_path, recipient="broken@acme.com",
               attachment_path=shared_resume)
-    stage_one(conn, tmp_path, recipient="fine@acme.com", latex_enabled=True)
+    stage_one(conn, tmp_path, recipient="fine@acme.com")
     shared_resume.unlink()  # the shared source vanishes before drain
 
     send_fn, calls = fake_smtp()
@@ -378,7 +376,7 @@ def test_manifest_missing_key_does_not_abort_the_whole_drain(conn, tmp_path):
 def test_missing_attachment_file_does_not_abort_the_whole_drain(conn, tmp_path):
     stage_one(conn, tmp_path, recipient="noattachment@acme.com")
     stage_one(conn, tmp_path, recipient="fine@acme.com")
-    (tmp_path / "workdir" / "c" / "noattachment@acme.com" / "r.pdf").unlink()
+    (tmp_path / "noattachment@acme.com.pdf").unlink()
 
     gc = make_global_config(tmp_path)
     send_fn, _ = fake_smtp()
@@ -1116,7 +1114,7 @@ def test_drain_does_not_double_send_a_recipient_restaged_into_a_new_campaign_mid
         conn, campaign="c2", recipient="jane@acme.com", persona="founder", cadence=[2, 5, 7],
         subject="Hi again", body="Body", stage_bodies=["s1", "s2", "s3"],
         attachment_path=make_attachment(tmp_path, "jane2.pdf"), attachment_name="r.pdf",
-        latex_enabled=True, workdir_root=tmp_path / "workdir",
+        workdir_root=tmp_path / "workdir",
     )
 
     captured = []

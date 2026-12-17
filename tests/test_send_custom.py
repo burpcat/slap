@@ -21,7 +21,7 @@ def test_no_attachment_send_omits_the_attachment(tmp_path):
     stage_recipient(
         conn, campaign="__custom__", recipient="a@x.com", persona="custom",
         cadence=[], subject="Hi", body="Body", stage_bodies=[],
-        attachment_path=None, attachment_name=None, latex_enabled=False,
+        attachment_path=None, attachment_name=None,
         workdir_root=workdir_root,
     )
     captured = {}
@@ -46,7 +46,7 @@ def test_no_attachment_manifest_records_none(tmp_path):
     workdir = stage_recipient(
         conn, campaign="__custom__", recipient="a@x.com", persona="custom",
         cadence=[2], subject="Hi", body="Body", stage_bodies=["s1"],
-        attachment_path=None, attachment_name=None, latex_enabled=False,
+        attachment_path=None, attachment_name=None,
         workdir_root=workdir_root,
     )
     import json
@@ -97,7 +97,7 @@ def test_send_custom_no_attachment_stages(tmp_path):
     editor = _fake_editor(tmp_path)
     _write_config(tmp_path, editor)
     # recipient, no follow-up, attachment mode 4 (none), confirm stage
-    stdin = "jane@acme.com\nn\n4\ny\n"
+    stdin = "jane@acme.com\nn\n3\ny\n"
     result = _run("send", "custom", cwd=tmp_path, stdin=stdin)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Staged jane@acme.com (custom send)." in result.stdout
@@ -116,7 +116,7 @@ def test_send_custom_stage_confirm_defaults_to_yes(tmp_path):
     editor = _fake_editor(tmp_path)
     _write_config(tmp_path, editor)
     # recipient, no follow-up, attachment mode 4 (none), confirm = bare Enter
-    stdin = "jane@acme.com\nn\n4\n\n"
+    stdin = "jane@acme.com\nn\n3\n\n"
     result = _run("send", "custom", cwd=tmp_path, stdin=stdin)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Staged jane@acme.com (custom send)." in result.stdout
@@ -133,7 +133,7 @@ def test_send_custom_with_one_followup_records_custom_cadence(tmp_path):
     _write_config(tmp_path, editor)
     import json
     # recipient, add follow-up=y, gap=3, (editor writes stage1), no more=n, attach mode 4, confirm
-    stdin = "jane@acme.com\ny\n3\nn\n4\ny\n"
+    stdin = "jane@acme.com\ny\n3\nn\n3\ny\n"
     result = _run("send", "custom", cwd=tmp_path, stdin=stdin)
     assert result.returncode == 0, result.stdout + result.stderr
 

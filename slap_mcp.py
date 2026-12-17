@@ -28,18 +28,37 @@ Register:  claude mcp add --scope user slap -- <repo>/.venv/bin/python <repo>/sl
 """
 import json
 import os
+import re
 from pathlib import Path
 
+import yaml
 from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from slap import domains, leads, outreach, tracking
+from slap import domains, dropcheck, leads, outreach, tracking
 from slap.config import ConfigError, load_global_config
 from slap.profile import LEARNED_FILE, ProfileError, save_learned
 
 REPO_ROOT = Path(__file__).resolve().parent
 STAR_FILE = "star.json"  # inside config.yaml references_dir
+# star.json keys slap_stars leaves out: `permutations` is 24 generated reorderings of
+# each entry's `star` parts (~75% of the file), résumé-writing material Claude never
+# needs for a drop. Returned, it would quadruple the tokens per fetched entry.
+OMITTED_STAR_KEYS = {"permutations"}
+# The owner's private writing rules (fixed facts, never-claim list, voice) live next
+# to star.json, outside this public repo: `rules` (text for Claude) and `banned`
+# (extra [{pattern, why}] for slap/dropcheck.py on top of its generic list).
+RULES_FILE = "slap-rules.yaml"
+
+# What this chat already holds. One MCP server process serves one Claude Code
+# session, so this is per-chat memory: the star.json index (with the private
+# writing rules) goes out once, and a
+# JD Claude passed to slap_capture isn't echoed back by slap_application. Both
+# tools take include_* flags for when the chat lost them (e.g. after compaction).
+_seen = {"index": False, "jds": set()}
+INDEX_SENT = "sent earlier in this chat; call slap_application(include_index=true) if you no longer have it"
+JD_SENT = "already in this chat; call slap_application(include_jd=true) if you no longer have it"
 
 server = MCPServer(
     "slap",
@@ -68,6 +87,12 @@ def _lead(conn, lead_id):
 def _load_stars(global_config) -> list:
     """star.json's `experiences` list. Only id/title/tags are relied on; every
     other key in an entry is passed through untouched."""
+    return _load_star_doc(global_config)["experiences"]
+
+
+def _load_star_doc(global_config) -> dict:
+    """The whole star.json (experiences validated; `fixed_facts` and the
+    per-résumé `resumes` block passed through when present)."""
     if global_config.references_dir is None:
         raise ToolError(f"references_dir is not set in {global_config.path} — point it at the folder "
                         f"holding {STAR_FILE}")
@@ -75,7 +100,8 @@ def _load_stars(global_config) -> list:
     if not path.is_file():
         raise ToolError(f"{path} not found (references_dir in {global_config.path})")
     try:
-        experiences = json.loads(path.read_text(encoding="utf-8"))["experiences"]
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        experiences = doc["experiences"]
     except (json.JSONDecodeError, KeyError, TypeError) as e:
         raise ToolError(f"{path}: expected a JSON object with an 'experiences' list ({e})") from e
     if not isinstance(experiences, list):
@@ -84,7 +110,38 @@ def _load_stars(global_config) -> list:
         missing = [k for k in ("id", "title", "tags") if not isinstance(entry, dict) or k not in entry]
         if missing:
             raise ToolError(f"{path}: experiences[{i}] is missing {missing}")
-    return experiences
+    return doc
+
+
+def _load_rules(global_config) -> dict:
+    """The private rules file: {"rules": text or None, "banned": [(pattern, why)],
+    "error": None or why it couldn't be used}. A missing or broken file is
+    reported, never fatal: drafting still works, with the gap named."""
+    out = {"rules": None, "banned": [], "error": None}
+    if global_config.references_dir is None:
+        out["error"] = f"references_dir is not set in {global_config.path}"
+        return out
+    path = global_config.references_dir / RULES_FILE
+    if not path.is_file():
+        out["error"] = f"{path} not found"
+        return out
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        out["rules"] = raw.get("rules") or None
+        out["banned"] = [(b["pattern"], b["why"]) for b in raw.get("banned") or []]
+        for pattern, _ in out["banned"]:
+            re.compile(pattern)
+    except (yaml.YAMLError, AttributeError, KeyError, TypeError, re.error) as e:
+        return {"rules": None, "banned": [], "error": f"{path}: {e}"}
+    return out
+
+
+def _evidence(global_config, lead) -> str:
+    """Everything a number in the drop may come from: the star.json bank
+    (minus the generated permutations), its fixed facts, and the posting."""
+    doc = _load_star_doc(global_config)
+    bank = [{k: v for k, v in e.items() if k not in OMITTED_STAR_KEYS} for e in doc["experiences"]]
+    return json.dumps([bank, doc.get("fixed_facts", {})]) + "\n" + lead["jd"] + " " + lead["role"]
 
 
 def _status(lead) -> str:
@@ -109,7 +166,7 @@ def _warnings(conn, global_config, lead) -> list:
     return out
 
 
-def _application(conn, global_config, lead) -> dict:
+def _application(conn, global_config, lead, *, include_index=False) -> dict:
     out = {
         "lead_id": lead["lead_id"], "company": lead["company"], "role": lead["role"], "url": lead["url"],
         "jd": lead["jd"], "status": _status(lead),
@@ -131,9 +188,21 @@ def _application(conn, global_config, lead) -> dict:
     except outreach.OutreachError as e:
         raise ToolError(str(e)) from e
     try:
-        out["stars"] = [{"id": s["id"], "title": s["title"], "tags": s["tags"]} for s in _load_stars(global_config)]
+        doc = _load_star_doc(global_config)
     except ToolError as e:
         out["stars"], out["stars_error"] = [], str(e)
+        return out
+    if _seen["index"] and not include_index:
+        out["stars"] = out["writing_rules"] = INDEX_SENT
+    else:
+        out["stars"] = [{"id": s["id"], "title": s["title"], "tags": s["tags"]} for s in doc["experiences"]]
+        rules = _load_rules(global_config)
+        out["writing_rules"] = rules["rules"] or f"none: {rules['error']}"
+        _seen["index"] = True
+    if not out["resume"]:
+        tags = list(camp.resume_paths) if camp else list(global_config.send_tags)
+        out["resume_suggestion"] = outreach.suggest_resume(f"{lead['role']}\n{lead['jd']}", doc.get("resumes", {}),
+                                                           tags)
     return out
 
 
@@ -162,28 +231,41 @@ def slap_capture(url: str, jd: str = "", company: str = "", role: str = "", camp
         lead_id, created = leads.capture(conn, url=url, jd=jd, company=company, role=role, **details)
     except (leads.LeadError, outreach.OutreachError) as e:
         raise ToolError(str(e)) from e
+    if jd.strip():
+        _seen["jds"].add(lead_id)  # Claude just passed it in, so the chat has it
     out = _application(conn, global_config, leads.get(conn, lead_id))
     del out["jd"]
     return {"created": created, **out}
 
 
 @server.tool()
-def slap_application(lead_id: str | None = None) -> dict:
+def slap_application(lead_id: str | None = None, include_jd: bool = False, include_index: bool = False) -> dict:
     """The one application to work on (default: the one the owner touched
-    most recently). Includes the JD, dedup warnings, the campaign's drop
-    fields (with hints) and template, the current drop + email preview, and
-    the star.json index. Name the company and role back to the owner before
-    working."""
+    most recently). Includes dedup warnings, the campaign's drop fields (with
+    hints) and template, the current drop + email preview, and, when no résumé
+    is set yet, a keyword-based résumé suggestion (the owner still chooses).
+    The JD and the star.json index are sent once per chat; pass include_jd /
+    include_index to get them again. Name the company and role back to the
+    owner before working."""
     global_config = _config()
     conn = tracking.connect()
-    return _application(conn, global_config, _lead(conn, lead_id))
+    lead = _lead(conn, lead_id)
+    out = _application(conn, global_config, lead, include_index=include_index)
+    if lead["lead_id"] in _seen["jds"] and not include_jd:
+        out["jd"] = JD_SENT
+    else:
+        _seen["jds"].add(lead["lead_id"])
+    return out
 
 
 @server.tool()
 def slap_save_drop(lead_id: str, fields: dict[str, str]) -> dict:
     """Save the drop (values for the application's drop_fields) and return the
-    rendered email and the application's status. Never stages: if the owner
-    has already applied, call slap_applied again to stage the reach-out."""
+    rendered email, the application's status, and `checks`: warnings from a
+    mechanical check of what you wrote (numbers not in star.json, banned
+    phrases, bullet shape, missing "about"). Fix each and save again, or tell
+    the owner why it stays. Never stages: if the owner has already applied,
+    call slap_applied again to stage the reach-out."""
     if not lead_id:
         raise ToolError("lead_id is required; take it from slap_application")
     global_config = _config()
@@ -199,13 +281,22 @@ def slap_save_drop(lead_id: str, fields: dict[str, str]) -> dict:
             raise ToolError(f"not drop fields for campaign '{camp.name}': {unknown} (fields: {sorted(allowed)})")
         leads.save_drop(conn, lead["lead_id"], fields)
         lead = leads.get(conn, lead["lead_id"])
-        return {"email": outreach.public(outreach.render(lead, global_config)), "status": _status(lead)}
+        email = outreach.public(outreach.render(lead, global_config))
     except (leads.LeadError, outreach.OutreachError) as e:
         raise ToolError(str(e)) from e
+    rules = _load_rules(global_config)
+    try:
+        checks = dropcheck.check_drop(fields, evidence=_evidence(global_config, lead), extra_banned=rules["banned"])
+    except ToolError as e:
+        checks = [f"drop check skipped: {e}"]
+    if rules["error"]:
+        checks.append(f"personal claim checks skipped: {rules['error']}")
+    return {"email": email, "status": _status(lead), "checks": checks}
 
 
 @server.tool()
-def slap_applied(lead_id: str, resume: str, to: str, acknowledge_warnings: bool = False) -> dict:
+def slap_applied(lead_id: str, resume: str, to: str, acknowledge_warnings: bool = False,
+                 followups: int | None = None) -> dict:
     """Record that the OWNER submitted this application, uploading résumé
     `resume` (a send_tag), and stage the reach-out to `to` (the application's
     contact email, so the owner's confirm shows who gets it) if the drop and
@@ -213,7 +304,9 @@ def slap_applied(lead_id: str, resume: str, to: str, acknowledge_warnings: bool 
     the résumé they uploaded; call it again after a missing piece is filled
     in. Returns the outreach status: staged | already_staged | incomplete
     (+missing) | busy (+reason) | needs_confirm (+warnings: ask the owner,
-    then re-call with acknowledge_warnings=true)."""
+    then re-call with acknowledge_warnings=true). `followups`: send only the
+    first N follow-ups (0 = initial email only); omit for the campaign's full
+    schedule. Pass it only when the owner asks for fewer."""
     if not lead_id:
         raise ToolError("lead_id is required; take it from slap_application")
     global_config = _config()
@@ -221,7 +314,7 @@ def slap_applied(lead_id: str, resume: str, to: str, acknowledge_warnings: bool 
     lead = _lead(conn, lead_id)
     try:
         return outreach.apply(conn, global_config, lead["lead_id"], resume, to=to,
-                              acknowledge_warnings=acknowledge_warnings)
+                              acknowledge_warnings=acknowledge_warnings, followups=followups)
     except (leads.LeadError, outreach.OutreachError) as e:
         raise ToolError(str(e)) from e
 
@@ -254,12 +347,13 @@ def slap_save_answer(question: str, answer: str) -> dict:
 
 @server.tool()
 def slap_stars(ids: list[str]) -> list[dict]:
-    """Full star.json entries for the given ids (the claim source for the drop and answers)."""
+    """star.json entries for the given ids (the claim source for the drop and answers),
+    without the generated `permutations`."""
     by_id = {s["id"]: s for s in _load_stars(_config())}
     unknown = [i for i in ids if i not in by_id]
     if unknown:
         raise ToolError(f"unknown STAR ids: {unknown}")
-    return [by_id[i] for i in ids]
+    return [{k: v for k, v in by_id[i].items() if k not in OMITTED_STAR_KEYS} for i in ids]
 
 
 def main():

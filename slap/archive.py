@@ -2,9 +2,8 @@
 staged (post-launch feature, not in the original Build Order).
 
 Populated with **symlinks, not copies** — the real bytes live in exactly one
-place (the per-recipient compiled PDF in `workdir/<campaign>/<recipient>/`
-for LaTeX campaigns, or the shared `campaigns/<name>/<attachment_file>` for
-static ones), consistent with CLAUDE.md's "one source of truth" rule.
+place (the shared résumé PDF in the docs dir, or a recipient's snapshot in
+`workdir/<campaign>/<recipient>/`), consistent with CLAUDE.md's "one source of truth" rule.
 
 `RESUME_ARCHIVE_DIR` is read directly from the environment — loaded into
 `os.environ` by python-dotenv the same way `GMASS_API_KEY` is (slap.py's
@@ -29,7 +28,7 @@ from datetime import date
 from pathlib import Path
 
 from slap import display
-from slap.latex import LatexError, page_count
+from pypdf import PdfReader
 
 ENV_VAR = "RESUME_ARCHIVE_DIR"
 
@@ -174,7 +173,7 @@ def copy_reused_resume(entry: Path, workdir: Path, attachment_name: str) -> Path
     """Resolve `entry` (an archive symlink) to its real target, validate
     it's a real, non-empty, readable PDF, and COPY (never symlink) it into
     `workdir` as `attachment_name` — the same workdir/<campaign>/<recipient>/
-    layout the LaTeX loop already stages into (see slap.latex.
+    layout every staged send uses (see slap.queue.
     recipient_workdir), so it flows through the existing attach/archive path
     unchanged. Copy, not symlink or shared reference: this file must stay
     correct at actual send time regardless of what `cleanup` later does to
@@ -190,8 +189,8 @@ def copy_reused_resume(entry: Path, workdir: Path, attachment_name: str) -> Path
     if target.stat().st_size == 0:
         raise ArchiveError(f"{entry.name}'s target is empty ({target})")
     try:
-        pages = page_count(target)
-    except LatexError as e:
+        pages = len(PdfReader(str(target)).pages)
+    except Exception as e:
         raise ArchiveError(f"{entry.name}'s target isn't a readable PDF ({target}): {e}") from e
     if pages < 1:
         raise ArchiveError(f"{entry.name}'s target has no pages ({target})")

@@ -26,7 +26,7 @@ def test_stage_recipient_writes_queued_event_only_not_sent(tmp_path):
     stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Jane_Resume.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="Jane_Resume.pdf",
         workdir_root=tmp_path / "workdir",
     )
     events = [dict(r) for r in conn.execute("SELECT * FROM events")]
@@ -44,7 +44,7 @@ def test_stage_recipient_records_name_in_queued_event_meta(tmp_path):
     stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Jane_Resume.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="Jane_Resume.pdf",
         name="Jane Doe", workdir_root=tmp_path / "workdir",
     )
     events = [dict(r) for r in conn.execute("SELECT * FROM events WHERE type = 'queued'")]
@@ -57,24 +57,23 @@ def test_stage_recipient_name_defaults_to_blank(tmp_path):
     stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Jane_Resume.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="Jane_Resume.pdf",
         workdir_root=tmp_path / "workdir",
     )
     events = [dict(r) for r in conn.execute("SELECT * FROM events WHERE type = 'queued'")]
     assert json.loads(events[0]["meta"])["name"] == ""
 
 
-def test_stage_recipient_writes_manifest_and_copies_attachment(tmp_path):
+def test_stage_recipient_writes_manifest(tmp_path):
     conn = connect(tmp_path / "test.db")
     attachment = make_attachment(tmp_path)
     workdir_root = tmp_path / "workdir"
     workdir = stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi {{company}}", body="Body text", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Jane_Resume.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="Jane_Resume.pdf",
         workdir_root=workdir_root,
     )
-    assert (workdir / "Jane_Resume.pdf").exists()
     manifest = load_manifest(workdir)
     assert manifest["subject"] == "Hi {{company}}"
     assert manifest["body"] == "Body text"
@@ -84,24 +83,8 @@ def test_stage_recipient_writes_manifest_and_copies_attachment(tmp_path):
     assert manifest["attachment_name"] == "Jane_Resume.pdf"
 
 
-def test_stage_recipient_latex_enabled_records_no_attachment_source(tmp_path):
-    # latex_enabled=True -> None signals "read from workdir/attachment_name"
-    # at drain time, since the compiled PDF genuinely differs per recipient.
-    conn = connect(tmp_path / "test.db")
-    attachment = make_attachment(tmp_path)
-    workdir = stage_recipient(
-        conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
-        subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Jane_Resume.pdf", latex_enabled=True,
-        workdir_root=tmp_path / "workdir",
-    )
-    manifest = load_manifest(workdir)
-    assert manifest["attachment_source"] is None
-    assert (workdir / "Jane_Resume.pdf").exists()
-
-
 def test_stage_recipient_static_does_not_copy_attachment_into_workdir(tmp_path):
-    # A static (latex-disabled) campaign's attachment is identical for every
+    # A shared campaign résumé is identical for every
     # recipient — copying it into each recipient's workdir would be false
     # per-recipient state. It must stay un-copied; the manifest instead
     # records the shared source path directly.
@@ -110,7 +93,7 @@ def test_stage_recipient_static_does_not_copy_attachment_into_workdir(tmp_path):
     workdir = stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=shared_resume, attachment_name="Jane_Resume.pdf", latex_enabled=False,
+        attachment_path=shared_resume, attachment_name="Jane_Resume.pdf",
         workdir_root=tmp_path / "workdir",
     )
     assert not (workdir / "Jane_Resume.pdf").exists()  # never copied
@@ -126,7 +109,7 @@ def test_stage_recipient_static_multiple_recipients_share_one_source_no_duplicat
         workdir = stage_recipient(
             conn, campaign="c", recipient=recipient, persona="recruiter", cadence=[2, 3, 5],
             subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-            attachment_path=shared_resume, attachment_name="Resume.pdf", latex_enabled=False,
+            attachment_path=shared_resume, attachment_name="Resume.pdf",
             workdir_root=workdir_root,
         )
         assert not (workdir / "Resume.pdf").exists()
@@ -135,9 +118,8 @@ def test_stage_recipient_static_multiple_recipients_share_one_source_no_duplicat
     assert list(workdir_root.rglob("*.pdf")) == []
 
 
-def test_stage_recipient_does_not_double_copy_already_staged_attachment(tmp_path):
-    # Mirrors the LaTeX-loop case (step 8): the attachment is already sitting
-    # in the recipient's own workdir under attachment_name.
+def test_stage_recipient_leaves_an_attachment_already_in_the_workdir_untouched(tmp_path):
+    # The attachment is already sitting in the recipient's own workdir.
     conn = connect(tmp_path / "test.db")
     workdir_root = tmp_path / "workdir"
     workdir_root_recipient = workdir_root / "c" / "jane@acme.com"
@@ -148,7 +130,7 @@ def test_stage_recipient_does_not_double_copy_already_staged_attachment(tmp_path
     stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=already_staged, attachment_name="Jane_Resume.pdf", latex_enabled=True,
+        attachment_path=already_staged, attachment_name="Jane_Resume.pdf",
         workdir_root=workdir_root,
     )
     assert already_staged.read_bytes() == b"%PDF-already-there"
@@ -156,23 +138,15 @@ def test_stage_recipient_does_not_double_copy_already_staged_attachment(tmp_path
 
 # --- resend_bounced: bounce remediation (post-launch feature) --------------
 
-def _write_valid_pdf(path):
-    from pypdf import PdfWriter
-    writer = PdfWriter()
-    writer.add_blank_page(width=200, height=200)
-    with open(path, "wb") as f:
-        writer.write(f)
-
-
 def _stage_and_bounce(conn, tmp_path, *, recipient, campaign="c", persona="recruiter",
-                      company="", role="", req_id="", name="", latex_enabled=True, workdir_root=None,
+                      company="", role="", req_id="", name="", workdir_root=None,
                       reason="550 no such user"):
     workdir_root = workdir_root or (tmp_path / "workdir")
     attachment = make_attachment(tmp_path, name=f"orig-{recipient.replace('@', '-')}.pdf")
     stage_recipient(
         conn, campaign=campaign, recipient=recipient, persona=persona, cadence=[2, 3, 5],
         subject="Hi {{company}}", body="Body text", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Resume.pdf", latex_enabled=latex_enabled,
+        attachment_path=attachment, attachment_name="Resume.pdf",
         company=company, role=role, req_id=req_id, name=name, workdir_root=workdir_root,
     )
     append_event(conn, type="sent", recipient=recipient, campaign=campaign, stage=0, gmass_campaign_id="1")
@@ -237,7 +211,7 @@ def test_resend_bounced_raises_when_recipient_is_not_bounced(tmp_path):
     stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Resume.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="Resume.pdf",
         workdir_root=workdir_root,
     )
     with pytest.raises(QueueError, match="not bounced"):
@@ -253,7 +227,7 @@ def test_resend_bounced_static_campaign_reuses_shared_attachment_source(tmp_path
     stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=shared_pdf, attachment_name="Resume.pdf", latex_enabled=False,
+        attachment_path=shared_pdf, attachment_name="Resume.pdf",
         workdir_root=workdir_root,
     )
     append_event(conn, type="sent", recipient="jane@acme.com", campaign="c", stage=0, gmass_campaign_id="1")
@@ -267,73 +241,15 @@ def test_resend_bounced_static_campaign_reuses_shared_attachment_source(tmp_path
     assert not (workdir / "Resume.pdf").exists()  # never duplicated per-recipient
 
 
-def test_resend_bounced_raises_when_pdf_missing_and_archive_match_not_yet_chosen(tmp_path):
-    # A match existing is NOT enough to auto-reuse it, even when there's
-    # only one -- same "never auto-pick, always a real confirmed choice"
-    # rule the original résumé-reuse feature (_offer_resume_reuse) already
-    # follows. Without an explicit archive_choice, this must fail loud
-    # rather than silently guessing.
+def test_resend_bounced_refuses_a_legacy_manifest_with_no_attachment_source(tmp_path):
     conn = connect(tmp_path / "test.db")
-    workdir_root = _stage_and_bounce(conn, tmp_path, recipient="jane@acme.com", company="Acme", role="SWE")
-    original_workdir = workdir_root / "c" / "jane@acme.com"
-    (original_workdir / "Resume.pdf").unlink()  # simulate slap.cleanup having reclaimed it
+    workdir_root = _stage_and_bounce(conn, tmp_path, recipient="jane@acme.com")
+    manifest_path = workdir_root / "c" / "jane@acme.com" / "staged.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["attachment_source"] = None
+    manifest_path.write_text(json.dumps(manifest))
 
-    archive_dir = tmp_path / "archive"
-    archive_dir.mkdir()
-    archived_pdf = tmp_path / "archived.pdf"
-    _write_valid_pdf(archived_pdf)
-    (archive_dir / "acme-swe-2026-01-01.pdf").symlink_to(archived_pdf)
-
-    with pytest.raises(QueueError, match="none chosen"):
-        resend_bounced(conn, original_recipient="jane@acme.com", corrected_email="jane2@acme.com",
-                        archive_dir=archive_dir, workdir_root=workdir_root)
-
-
-def test_resend_bounced_reuses_an_explicitly_chosen_archive_entry(tmp_path):
-    conn = connect(tmp_path / "test.db")
-    workdir_root = _stage_and_bounce(conn, tmp_path, recipient="jane@acme.com", company="Acme", role="SWE")
-    original_workdir = workdir_root / "c" / "jane@acme.com"
-    (original_workdir / "Resume.pdf").unlink()  # simulate slap.cleanup having reclaimed it
-
-    archive_dir = tmp_path / "archive"
-    archive_dir.mkdir()
-    archived_pdf = tmp_path / "archived.pdf"
-    _write_valid_pdf(archived_pdf)
-    entry = archive_dir / "acme-swe-2026-01-01.pdf"
-    entry.symlink_to(archived_pdf)
-
-    workdir = resend_bounced(conn, original_recipient="jane@acme.com", corrected_email="jane2@acme.com",
-                              archive_dir=archive_dir, archive_choice=entry, workdir_root=workdir_root)
-    assert (workdir / "Resume.pdf").exists()
-    assert (workdir / "Resume.pdf").read_bytes() == archived_pdf.read_bytes()
-
-
-def test_resend_bounced_raises_queue_error_when_chosen_archive_entry_is_broken(tmp_path):
-    conn = connect(tmp_path / "test.db")
-    workdir_root = _stage_and_bounce(conn, tmp_path, recipient="jane@acme.com", company="Acme", role="SWE")
-    original_workdir = workdir_root / "c" / "jane@acme.com"
-    (original_workdir / "Resume.pdf").unlink()
-
-    archive_dir = tmp_path / "archive"
-    archive_dir.mkdir()
-    gone = tmp_path / "gone.pdf"
-    gone.write_bytes(b"%PDF-fake")
-    entry = archive_dir / "acme-swe-2026-01-01.pdf"
-    entry.symlink_to(gone)
-    gone.unlink()  # dangling target
-
-    with pytest.raises(QueueError, match="could not reuse"):
-        resend_bounced(conn, original_recipient="jane@acme.com", corrected_email="jane2@acme.com",
-                        archive_dir=archive_dir, archive_choice=entry, workdir_root=workdir_root)
-
-
-def test_resend_bounced_raises_when_pdf_missing_and_no_archive_match(tmp_path):
-    conn = connect(tmp_path / "test.db")
-    workdir_root = _stage_and_bounce(conn, tmp_path, recipient="jane@acme.com", company="Acme", role="SWE")
-    original_workdir = workdir_root / "c" / "jane@acme.com"
-    (original_workdir / "Resume.pdf").unlink()
-
-    with pytest.raises(QueueError, match="re-paste the LaTeX source"):
+    with pytest.raises(QueueError, match="legacy"):
         resend_bounced(conn, original_recipient="jane@acme.com", corrected_email="jane2@acme.com",
                         workdir_root=workdir_root)
 
@@ -349,13 +265,13 @@ def test_due_recipients_includes_queued_excludes_already_sent(tmp_path):
     stage_recipient(
         conn, campaign="c", recipient="queued-only@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="r.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="r.pdf",
         workdir_root=tmp_path / "workdir",
     )
     stage_recipient(
         conn, campaign="c", recipient="already-sent@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="r.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="r.pdf",
         workdir_root=tmp_path / "workdir",
     )
     append_event(conn, type="sent", recipient="already-sent@acme.com", campaign="c",
@@ -386,7 +302,7 @@ def test_due_recipients_includes_recipient_re_staged_after_a_prior_campaigns_sen
     stage_recipient(
         conn, campaign="new-campaign", recipient=recipient, persona="founder", cadence=[2, 5, 7],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="r.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="r.pdf",
         workdir_root=tmp_path / "workdir",
     )
 
@@ -666,26 +582,6 @@ def test_ooo_cadence_exhausted_send_failed_permanently_closes_the_pending_resend
 WHEN = date(2026, 7, 8)
 
 
-def test_stage_recipient_archives_latex_attachment_at_its_real_workdir_path(tmp_path):
-    conn = connect(tmp_path / "test.db")
-    attachment = make_attachment(tmp_path)
-    archive_dir = tmp_path / "archive"
-    archive_dir.mkdir()
-    workdir_root = tmp_path / "workdir"
-
-    stage_recipient(
-        conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
-        subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Jane_Resume.pdf", latex_enabled=True,
-        company="Acme", role="SWE", archive_dir=archive_dir, when=WHEN,
-        workdir_root=workdir_root,
-    )
-
-    link = archive_dir / "acme-swe-2026-07-08.pdf"
-    assert list(archive_dir.iterdir()) == [link]
-    assert link.resolve() == (workdir_root / "c" / "jane@acme.com" / "Jane_Resume.pdf").resolve()
-
-
 def test_stage_recipient_archives_static_attachment_at_its_shared_path(tmp_path):
     conn = connect(tmp_path / "test.db")
     shared_resume = make_attachment(tmp_path, name="campaign_resume.pdf")
@@ -695,7 +591,7 @@ def test_stage_recipient_archives_static_attachment_at_its_shared_path(tmp_path)
     stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=shared_resume, attachment_name="Resume.pdf", latex_enabled=False,
+        attachment_path=shared_resume, attachment_name="Resume.pdf",
         company="Acme", role="SWE", archive_dir=archive_dir, when=WHEN,
         workdir_root=tmp_path / "workdir",
     )
@@ -713,7 +609,7 @@ def test_stage_recipient_rerun_same_recipient_does_not_duplicate_archive_symlink
     kwargs = dict(
         conn=conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Jane_Resume.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="Jane_Resume.pdf",
         company="Acme", role="SWE", archive_dir=archive_dir, when=WHEN, workdir_root=workdir_root,
     )
 
@@ -736,7 +632,7 @@ def test_stage_recipient_two_recipients_colliding_on_name_get_dash_2(tmp_path):
         stage_recipient(
             conn, campaign="c", recipient=recipient, persona="recruiter", cadence=[2, 3, 5],
             subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-            attachment_path=attachment, attachment_name="Resume.pdf", latex_enabled=True,
+            attachment_path=attachment, attachment_name="Resume.pdf",
             company="Acme", role="SWE", archive_dir=archive_dir, when=WHEN,
             workdir_root=workdir_root,
         )
@@ -752,11 +648,11 @@ def test_stage_recipient_archive_dir_unset_still_succeeds_no_symlink(tmp_path):
     workdir = stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Jane_Resume.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="Jane_Resume.pdf",
         workdir_root=tmp_path / "workdir",
     )
 
-    assert (workdir / "Jane_Resume.pdf").exists()
+    assert (workdir / "staged.json").exists()
     events = [dict(r) for r in conn.execute("SELECT * FROM events")]
     assert len(events) == 1 and events[0]["type"] == "queued"
 
@@ -769,12 +665,12 @@ def test_stage_recipient_archive_dir_missing_still_succeeds_with_warning(tmp_pat
     workdir = stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Jane_Resume.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="Jane_Resume.pdf",
         company="Acme", role="SWE", archive_dir=missing_archive_dir, when=WHEN,
         workdir_root=tmp_path / "workdir",
     )
 
-    assert (workdir / "Jane_Resume.pdf").exists()  # the send-relevant staging still succeeded
+    assert (workdir / "staged.json").exists()  # the send-relevant staging still succeeded
     events = [dict(r) for r in conn.execute("SELECT * FROM events")]
     assert len(events) == 1 and events[0]["type"] == "queued"
     assert "skipping archive symlink" in capsys.readouterr().out

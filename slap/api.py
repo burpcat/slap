@@ -16,7 +16,7 @@ own top level — create_app() imports register_api lazily, inside its own
 function body, right before calling it. By the time that call happens,
 slap.dashboard has already finished executing top-to-bottom (create_app is
 being invoked, not defined), so this module's own top-level
-`from slap import dashboard` sees a fully-initialized module either way.
+`from slap import dashboard` sees a fully loaded module either way.
 
 Timestamp/date serialization: most widget functions already return raw UTC
 ISO-8601 strings for timestamps (exactly as stored in the `events` table,
@@ -51,7 +51,7 @@ from urllib.parse import urlsplit
 from flask import jsonify, request
 from flask.json.provider import DefaultJSONProvider
 
-from slap import archive, gmass_cache, tracking, ui_state
+from slap import archive, tracking, ui_state
 from slap.color import campaign_colors
 from slap.config import discover_campaigns
 from slap.domains import check_recipient
@@ -281,7 +281,7 @@ class ApiJSONProvider(DefaultJSONProvider):
         return super().default(o)
 
 
-def register_api(app, *, get_conn, db_path, global_config, consumer_domains, imap_config, redis_client, log_dir):
+def register_api(app, *, get_conn, db_path, global_config, consumer_domains, imap_config, log_dir):
     """Registers every `/api/*` JSON route on `app`, closing over the same
     per-request `get_conn()` and startup-resolved params create_app() already
     built for the Jinja routes -- mirrors that function's own closure style
@@ -296,6 +296,7 @@ def register_api(app, *, get_conn, db_path, global_config, consumer_domains, ima
     from slap import dashboard
 
     app.json = ApiJSONProvider(app)
+    last_sync = [None]  # last POST /api/refresh result (this process only)
 
     @app.before_request
     def _local_only():
@@ -313,7 +314,7 @@ def register_api(app, *, get_conn, db_path, global_config, consumer_domains, ima
         # three ride along here even though index() itself doesn't render
         # them (a later frontend collapses Home+Pipeline's overlap).
         conn = get_conn()
-        gmass_data = dashboard.get_gmass_dependent_data(imap_config, consumer_domains, redis_client, db_path)
+        gmass_data = dashboard.engagement_data(conn, consumer_domains, last_sync[0])
         return jsonify({
             "sync_result": gmass_data["sync_result"],
             "replies": gmass_data["replies"],
@@ -333,7 +334,7 @@ def register_api(app, *, get_conn, db_path, global_config, consumer_domains, ima
         # stopped_outreach) -- Deliverability is being merged into Pipeline
         # per this endpoint's own task brief.
         conn = get_conn()
-        gmass_data = dashboard.get_gmass_dependent_data(imap_config, consumer_domains, redis_client, db_path)
+        gmass_data = dashboard.engagement_data(conn, consumer_domains, last_sync[0])
         return jsonify({
             # today_strip rides along (cheap, GMass-independent) so the
             # "follow-ups firing today" panel can show how many already FIRED
@@ -360,7 +361,7 @@ def register_api(app, *, get_conn, db_path, global_config, consumer_domains, ima
         # Engagement in the same redesign that merges Deliverability into
         # Pipeline, above).
         conn = get_conn()
-        gmass_data = dashboard.get_gmass_dependent_data(imap_config, consumer_domains, redis_client, db_path)
+        gmass_data = dashboard.engagement_data(conn, consumer_domains, last_sync[0])
         all_warm_but_silent = gmass_data["warm_but_silent"]
         hidden_recipients = dashboard._warm_but_silent_hidden_recipients(conn)
         show_hidden = request.args.get("show_hidden") == "1"
@@ -475,11 +476,10 @@ def register_api(app, *, get_conn, db_path, global_config, consumer_domains, ima
 
     @app.route("/api/sync-status")
     def api_sync_status():
-        # Lightweight banner poll -- reads the same cache
-        # get_gmass_dependent_data() already maintains, never triggers a
-        # second, independent GMass sweep of its own.
-        gmass_data = dashboard.get_gmass_dependent_data(imap_config, consumer_domains, redis_client, db_path)
-        return jsonify({"sync_result": gmass_data["sync_result"], "cache_status": gmass_data["cache_status"]})
+        # Lightweight banner poll: the last poll this process ran (None until
+        # one has). cache_status is constant 'fresh' -- nothing is cached.
+        empty = {"synced_at": None, "new_replies": 0, "new_clicks": 0, "new_bounces": 0, "errors": []}
+        return jsonify({"sync_result": last_sync[0] or empty, "cache_status": "fresh"})
 
     @app.route("/api/followups")
     def api_followups():
@@ -566,10 +566,6 @@ def register_api(app, *, get_conn, db_path, global_config, consumer_domains, ima
                 "error": f"could not tag {recipient} ({tag!r}) — GMass suppression call failed, "
                          f"nothing was recorded: {e}"
             }), 502
-        # Same cache-invalidation-on-success as reply_tag() -- any of the
-        # four tags can change actionable_replies()'s output (see that
-        # route's own comment for why this can't just sit stale for an hour).
-        gmass_cache.invalidate(redis_client)
         return jsonify({"ok": True})
 
     @app.route("/api/reachouts/<string:recipient>/stop", methods=["POST"])
@@ -655,14 +651,9 @@ def register_api(app, *, get_conn, db_path, global_config, consumer_domains, ima
 
     @app.route("/api/refresh", methods=["POST"])
     def api_refresh():
-        # Manual escalation of get_gmass_dependent_data's own background refresh
-        # (now an IMAP reply poll, not a GMass poll — route renamed from the
-        # legacy /api/gmass/refresh). Reports redis-unavailability in the body
-        # (200) rather than a redirect, since there's no page to redirect a
-        # JSON caller back to.
-        try:
-            gmass_cache.ping(redis_client)
-        except gmass_cache.RedisUnavailable:
-            return jsonify({"ok": False, "reason": "redis_unavailable"})
-        dashboard._spawn_background_refresh(db_path, imap_config, consumer_domains, redis_client)
-        return jsonify({"ok": True})
+        # Synchronous IMAP reply + bounce poll; remembered so the sync banner
+        # can show when this process last polled.
+        result = dashboard.sync_reports(get_conn(), imap_config)
+        result["synced_at"] = result["synced_at"].isoformat()
+        last_sync[0] = result
+        return jsonify({"ok": True, **result})

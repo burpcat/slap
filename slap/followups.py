@@ -97,8 +97,7 @@ def load_followup(slug: str, followups_dir: Path = FOLLOWUPS_DIR) -> dict:
 
 def save_followup(title: str, body: str, followups_dir: Path = FOLLOWUPS_DIR) -> dict:
     """Persist a new saved follow-up. Fail loud if a file for this title's slug
-    already exists — never a silent overwrite (same instinct as
-    slap.onboard's refusal to reuse an existing campaign folder name). Returns
+    already exists — never a silent overwrite. Returns
     the same {slug, title, body, path} shape as load_followup."""
     slug = slugify(title)
     path = followup_path(slug, followups_dir)

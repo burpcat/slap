@@ -23,7 +23,7 @@ CONTROL_SHEET.md):
   GMass timing (time-of-day, `skipWeekends`, etc.) can differ.
 - Preflight here (step 12) runs doctor's GLOBAL checks only (API key, sender
   fields, DB reachable, consumer_domains.txt present-or-seeded) — NOT the
-  per-campaign attachment/xelatex/code checks. By the time a recipient is
+  per-campaign attachment checks. By the time a recipient is
   queued, its campaign already passed those at `send` time and its
   attachment bytes are already baked into that recipient's staged.json; a
   drain batch can also span multiple campaigns, so there's no single
@@ -41,9 +41,9 @@ from datetime import timedelta
 from pathlib import Path
 
 from slap import doctor, imap, smtp, stages
-from slap.latex import WORKDIR_ROOT, recipient_workdir
 from slap.queue import (
-    due_for_followup, due_for_ooo_resend, due_for_remind, due_recipients, load_manifest,
+    WORKDIR_ROOT, due_for_followup, due_for_ooo_resend, due_for_remind, due_recipients, load_manifest,
+    recipient_workdir,
 )
 from slap.tracking import append_event
 
@@ -401,20 +401,19 @@ def _send_one(conn, smtp_config, row: dict, *, workdir_root: Path = WORKDIR_ROOT
         cadence = manifest["cadence"]
         subject = manifest["subject"]
         body = manifest["body"]
-        # attachment_source (static/latex-disabled campaigns): the shared
-        # campaigns/<name>/<attachment_file> path — read fresh at drain
+        # attachment_source: the shared résumé path — read fresh at drain
         # time, never copied per-recipient (identical bytes for everyone).
-        # Absent/None (latex-enabled campaigns, and any staged.json written
-        # before this field existed): read the per-recipient compiled PDF
-        # already sitting in this recipient's own workdir, as before.
-        # attachment_name is None (no sentinel file) for a no-attachment
-        # `send custom` (mode 4) — send with no attachment at all.
+        # attachment_name is None for a no-attachment `send custom` — send
+        # with no attachment at all. A manifest with a name but no source
+        # (a legacy per-recipient compiled attachment) fails loud.
         if attachment_name is None:
             attachment_arg = None
         else:
-            attachment_source = manifest.get("attachment_source")
-            attachment_path = Path(attachment_source) if attachment_source else workdir / attachment_name
-            attachment_arg = (attachment_name, attachment_path.read_bytes(), "application/pdf")
+            if not manifest.get("attachment_source"):
+                raise RunnerError("staged without an attachment_source (a legacy per-recipient compiled attachment) — "
+                                  "re-stage it with a static résumé")
+            attachment_arg = (attachment_name, Path(manifest["attachment_source"]).read_bytes(),
+                              "application/pdf")
     except Exception as e:
         append_event(conn, type="send_failed", recipient=recipient, campaign=campaign,
                      meta={"stage": "load_staged_data", "error": str(e)})

@@ -3,7 +3,7 @@
 See SLAP_BUILD_PROMPT.md §4 for the full schema and fail-loud rules. Validation
 here covers the config's own internal correctness (schema, cross-references,
 required files present with the right shape) — not external system state like
-`attachment_file`/`xelatex` presence, which is `doctor`'s job (§11, step 12).
+`attachment_file` presence, which is `doctor`'s job (§11, step 12).
 """
 from __future__ import annotations
 
@@ -110,13 +110,6 @@ class GlobalConfig:
     # load_global_config() below is what actually enforces "must be present
     # in config.yaml," not this dataclass's own constructor.
     signature: str = ""
-    # Also defaulted, but for a different reason than signature: this one is
-    # genuinely OPTIONAL, not "required but allowed to be empty." The whole
-    # Redis-cache feature is designed to gracefully degrade when Redis isn't
-    # configured/running at all (see slap/gmass_cache.py), so there's no
-    # fail-loud enforcement for this key anywhere — an owner who never adds
-    # a `redis:` block to config.yaml just gets this sensible local default.
-    redis_url: str = "redis://localhost:6379/0"
     # Deliberately a SEPARATE key from schedule.active_days, not a reuse of
     # it: active_days answers "when may SLAP's own local runner wake up" — a
     # low-stakes, reversible, purely local knob (worst case, a drain waits a
@@ -188,9 +181,8 @@ class CampaignConfig:
     path: Path
     persona: str
     cadence: list
-    latex_enabled: bool
     attachment_name: str
-    resume_paths: dict  # ordered tag -> resolved docs_dir/<file> Path; {} for latex campaigns
+    resume_paths: dict  # ordered tag -> resolved docs_dir/<file> Path
     fields: list
     subject_template: str
     body_template: str
@@ -276,18 +268,6 @@ def load_global_config(path: Path = CONFIG_PATH) -> GlobalConfig:
 
     consumer_domains_file = _require(raw, "tracking.consumer_domains_file", path)
 
-    # Optional block, unlike everything else above — no _require(). Absent
-    # `redis:` entirely, or absent `redis.url` within it, both just fall
-    # back to the dataclass default (see GlobalConfig.redis_url's own
-    # comment for why this one is genuinely optional, not required-but-
-    # allowed-to-be-empty like `signature`).
-    redis_raw = raw.get("redis") or {}
-    if not isinstance(redis_raw, dict):
-        raise ConfigError(f"{path}: 'redis' must be a mapping — got {redis_raw!r}")
-    redis_url = redis_raw.get("url", "redis://localhost:6379/0")
-    if not isinstance(redis_url, str):
-        raise ConfigError(f"{path}: redis.url must be a string — got {redis_url!r}")
-
     # The whole `gmass` block is optional now (see api_key_env above). These
     # two knobs configured GMass's server-side follow-up timer, which no longer
     # exists — nothing reads them post-migration, but they're still parsed/
@@ -303,7 +283,7 @@ def load_global_config(path: Path = CONFIG_PATH) -> GlobalConfig:
     if gmass_skip_holidays is not None and not isinstance(gmass_skip_holidays, bool):
         raise ConfigError(f"{path}: gmass.skip_holidays must be a boolean — got {gmass_skip_holidays!r}")
 
-    # Optional top-level knob (like redis.url): absent -> the dataclass default
+    # Optional top-level knob (`editor`): absent -> the dataclass default
     # "code --wait". Must be a non-empty string if present — an empty editor
     # command can't launch anything, so fail loud rather than silently no-op at
     # `send custom` time.
@@ -319,8 +299,7 @@ def load_global_config(path: Path = CONFIG_PATH) -> GlobalConfig:
     docs_dir = Path(docs_dir_raw)
 
     # Optional mapping tag -> filename (validated like `personas`): a dict of
-    # non-empty str->str. Absent -> {} (a config with only latex campaigns needs
-    # no send_tags). A static campaign that references an undefined tag fails
+    # non-empty str->str. Absent -> {}. A campaign that references an undefined tag fails
     # loud in load_campaign, so an empty/partial map is only a problem when used.
     send_tags_raw = raw.get("send_tags") or {}
     if not isinstance(send_tags_raw, dict):
@@ -353,7 +332,6 @@ def load_global_config(path: Path = CONFIG_PATH) -> GlobalConfig:
         consumer_domains_file=consumer_domains_file,
         path=path,
         signature=signature,
-        redis_url=redis_url,
         gmass_allowed_days=gmass_allowed_days,
         gmass_skip_holidays=gmass_skip_holidays,
         editor=editor,
@@ -403,10 +381,12 @@ def load_campaign(name: str, global_config: GlobalConfig, campaigns_dir: Path = 
     ):
         raise ConfigError(f"{yaml_path}: 'cadence' must be a non-empty list of positive integers")
 
-    latex_enabled = _require(raw, "latex.enabled", yaml_path)
-    if not isinstance(latex_enabled, bool):
-        raise ConfigError(f"{yaml_path}: latex.enabled must be true or false")
-    attachment_name = _require(raw, "latex.attachment_name", yaml_path)
+    if "latex" in raw:
+        raise ConfigError(f"{yaml_path}: 'latex' is no longer supported: remove it and put "
+                          f"attachment_name at the top level")
+    attachment_name = _require(raw, "attachment_name", yaml_path)
+    if not isinstance(attachment_name, str) or not attachment_name.strip():
+        raise ConfigError(f"{yaml_path}: 'attachment_name' must be a non-empty string — got {attachment_name!r}")
 
     # The old per-campaign `attachment_file: resume.pdf` model is gone — résumés
     # now live centrally in docs_dir and are referenced by tag. Fail loud with
@@ -418,25 +398,24 @@ def load_campaign(name: str, global_config: GlobalConfig, campaigns_dir: Path = 
             f"that tag under 'resumes:' here"
         )
     resume_paths = {}
-    if not latex_enabled:
-        # Omitted `resumes:` = the whole send_tags pool (the MCP flow picks per
-        # recipient). Present must still be a non-empty list.
-        resumes_raw = raw.get("resumes", list(global_config.send_tags))
-        if not isinstance(resumes_raw, list) or not resumes_raw:
+    # Omitted `resumes:` = the whole send_tags pool (the MCP flow picks per
+    # recipient). Present must still be a non-empty list.
+    resumes_raw = raw.get("resumes", list(global_config.send_tags))
+    if not isinstance(resumes_raw, list) or not resumes_raw:
+        raise ConfigError(
+            f"{yaml_path}: 'resumes' is empty — list send_tags under "
+            f"'resumes:' (first is the default), or omit it to offer every send_tag in "
+            f"{global_config.path} (currently none defined)"
+        )
+    for tag in resumes_raw:
+        if not isinstance(tag, str):
+            raise ConfigError(f"{yaml_path}: each 'resumes' entry must be a tag string — got {tag!r}")
+        if tag not in global_config.send_tags:
             raise ConfigError(
-                f"{yaml_path}: latex.enabled is false, so it needs résumés — list send_tags under "
-                f"'resumes:' (first is the default), or omit it to offer every send_tag in "
-                f"{global_config.path} (currently none defined)"
+                f"{yaml_path}: résumé tag '{tag}' is not defined in {global_config.path}'s send_tags "
+                f"(known tags: {sorted(global_config.send_tags)})"
             )
-        for tag in resumes_raw:
-            if not isinstance(tag, str):
-                raise ConfigError(f"{yaml_path}: each 'resumes' entry must be a tag string — got {tag!r}")
-            if tag not in global_config.send_tags:
-                raise ConfigError(
-                    f"{yaml_path}: résumé tag '{tag}' is not defined in {global_config.path}'s send_tags "
-                    f"(known tags: {sorted(global_config.send_tags)})"
-                )
-            resume_paths[tag] = global_config.docs_dir / global_config.send_tags[tag]
+        resume_paths[tag] = global_config.docs_dir / global_config.send_tags[tag]
 
     fields_raw = _require(raw, "fields", yaml_path)
     if not isinstance(fields_raw, list) or not fields_raw:
@@ -482,7 +461,6 @@ def load_campaign(name: str, global_config: GlobalConfig, campaigns_dir: Path = 
         path=campaign_path,
         persona=persona,
         cadence=cadence,
-        latex_enabled=latex_enabled,
         attachment_name=attachment_name,
         resume_paths=resume_paths,
         fields=fields,
@@ -495,12 +473,8 @@ def load_campaign(name: str, global_config: GlobalConfig, campaigns_dir: Path = 
 
 def parse_initial_txt_text(text: str, *, ctx: str = "initial.txt") -> tuple:
     """The Subject:-line + blank-line-separator shape shared by a real
-    initial.txt file (_validate_initial_txt below) AND `slap.onboard`'s
-    interactive wizard, which validates a live paste against this EXACT rule
-    before anything is written to campaigns/<name>/ — one source of truth so
-    the two can never quietly drift apart. `ctx` is whatever the caller wants
-    named in a raised ConfigError (a real path for the file-based caller, a
-    plain step label for the wizard, which has no file yet to name)."""
+    initial.txt file (_validate_initial_txt below). `ctx` is whatever the
+    caller wants named in a raised ConfigError."""
     lines = text.splitlines()
     if not lines or not lines[0].startswith("Subject:"):
         raise ConfigError(f"{ctx}: first line must be 'Subject: ...'")

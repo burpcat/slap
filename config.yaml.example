@@ -38,8 +38,8 @@ tracking:
   consumer_domains_file: consumer_domains.txt
 
 # Optional — folder holding every résumé PDF (defaults to "docs" if omitted).
-# Replaces the old per-campaign campaigns/<name>/resume.pdf: each static
-# (latex-off) campaign now references one or more of the send_tags below.
+# Replaces the old per-campaign campaigns/<name>/resume.pdf: each
+# campaign references one or more of the send_tags below.
 docs_dir: docs
 
 # Optional — named résumé shortcuts: tag -> filename inside docs_dir. A campaign
@@ -92,12 +92,3 @@ profile:
 # terminal editors block natively (`vim`, `nvim`, `nano`). `doctor` verifies the
 # binary is on PATH but never blocks a send/drain over it.
 editor: "code --wait"
-
-# Optional — entirely omittable. Caches GMass reply/click/bounce data for
-# the dashboard, refreshed hourly by `slap.py sync` (see LAUNCHD.md) instead
-# of on every page load. If this block (or Redis itself) isn't there, the
-# dashboard just falls back to live polling on open, exactly like before —
-# `doctor` reports whether Redis is actually reachable, but never blocks a
-# send/drain over it either way.
-redis:
-  url: redis://localhost:6379/0

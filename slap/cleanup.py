@@ -1,6 +1,6 @@
 """Stale-PDF cleanup (post-launch feature, not in the original Build Order).
 
-Compiled résumé PDFs are the heavy files in workdir/ — this identifies which
+Per-recipient résumé PDFs are the heavy files in workdir/ — this identifies which
 ones are safe to reclaim without ever risking a PDF an active or replied
 sequence still needs. Classification is deliberately NOT a file-age (mtime)
 delete: every signal comes from the append-only `events` log, cross-referenced
@@ -42,7 +42,7 @@ from pathlib import Path
 
 from slap import archive, stages
 from slap.config import GlobalConfig
-from slap.latex import WORKDIR_ROOT
+from slap.queue import WORKDIR_ROOT
 from slap.queue import MANIFEST_NAME, load_manifest
 
 DEFAULT_MIN_DAYS_IDLE = 15
@@ -203,7 +203,7 @@ def find_cleanup_candidates(conn, global_config: GlobalConfig, *,
             ))
             continue
         if not pdf_path.exists():
-            continue  # nothing heavy staged here (already cleaned, or latex-loop aborted)
+            continue  # nothing heavy staged here (already cleaned)
 
         verdict = classify_recipient(conn, campaign, recipient, global_config,
                                       min_days_idle=min_days_idle, now=now)
@@ -232,7 +232,7 @@ def delete_eligible(candidates: list) -> list:
     `eligible` list — this function does no classification of its own, so it
     can never delete something classify_recipient() didn't already clear.
     resume.tex is never referenced here and is therefore never at risk.
-    Missing sidecar files (e.g. a latex-off campaign has no .hash) are fine —
+    Missing sidecar files (the .hash is a legacy artifact; new sends have none) are fine —
     delete what exists, don't fail loud over an expected absence."""
     deleted = []
     for candidate in candidates:

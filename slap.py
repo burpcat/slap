@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""slap.py - personal cold job-outreach CLI over the GMass API.
+"""slap.py - personal cold job-outreach CLI over Gmail SMTP + IMAP.
 
 See SLAP_BUILD_PROMPT.md for the full spec and CONTROL_SHEET.md for the
 current build state / package layout.
@@ -20,13 +20,12 @@ from slap.config import (
     CampaignField, ConfigError, discover_campaigns, load_campaign, load_global_config,
     parse_initial_txt_text,
 )
-from slap.latex import recipient_workdir, run_latex_loop
 from slap.prompts import PASTE_TERMINATOR, read_paste
-from slap.queue import AmbiguousArchiveChoice, QueueError, resend_bounced, stage_recipient
+from slap.queue import QueueError, recipient_workdir, resend_bounced, stage_recipient
 from slap.templates import fill_template, merge_config_values, parse_drop
 from slap import (
-    archive, dashboard, doctor, domains, followups, gmass_cache, imap, init, launchd,
-    onboard, reload, runner, smtp, tracking,
+    archive, dashboard, doctor, domains, followups, imap, launchd,
+    reload, runner, smtp, tracking,
 )
 
 
@@ -72,8 +71,7 @@ def cmd_list(args):
         except ConfigError as e:
             display.error(f"{name}: ERROR — {e}")
             continue
-        latex_state = "latex on" if campaign.latex_enabled else "latex off"
-        print(f"{name}  persona={campaign.persona}  {latex_state}")
+        print(f"{name}  persona={campaign.persona}")
 
 
 def _run_doctor_or_exit(global_config, campaign=None):
@@ -306,16 +304,14 @@ def _ask_positive_int(prompt: str, *, read_line=input) -> int:
 
 def _choose_custom_attachment(workdir: Path, recipient: str, *, read_line=input):
     """Resolve the attachment for a custom send. Returns
-    (attachment_path|None, attachment_name|None, latex_enabled). Four modes
-    (per the owner's spec): pick a PDF already in this send's folder, paste an
-    absolute path, author LaTeX now (compile + the >1-page hard gate), or none."""
+    (attachment_path|None, attachment_name|None). Three modes: pick a PDF
+    already in this send's folder, paste an absolute path, or none."""
     while True:
         display.plain("\nAttachment:")
         display.plain(f"  1. Pick a PDF already placed in this send's folder ({workdir})")
         display.plain("  2. Paste an absolute path to a PDF")
-        display.plain("  3. Write a LaTeX résumé now (compile + >1-page gate)")
-        display.plain("  4. No attachment")
-        choice = read_line("Choose [1-4]: ").strip()
+        display.plain("  3. No attachment")
+        choice = read_line("Choose [1-3]: ").strip()
         if choice == "1":
             pdfs = sorted(workdir.glob("*.pdf"))
             if not pdfs:
@@ -329,7 +325,7 @@ def _choose_custom_attachment(workdir: Path, recipient: str, *, read_line=input)
             except (ValueError, IndexError):
                 display.warn("  Not understood.")
                 continue
-            return picked, picked.name, False
+            return picked, picked.name
         if choice == "2":
             p = Path(read_line("Absolute path to a PDF: ").strip()).expanduser()
             if not p.is_file():
@@ -338,18 +334,10 @@ def _choose_custom_attachment(workdir: Path, recipient: str, *, read_line=input)
             if p.suffix.lower() != ".pdf":
                 display.warn(f"  {p} is not a .pdf.")
                 continue
-            return p, p.name, False
+            return p, p.name
         if choice == "3":
-            name = read_line("Attachment filename the recipient sees [Resume.pdf]: ").strip() or "Resume.pdf"
-            tex_source = read_paste(f"\nPaste the LaTeX résumé source for {recipient}")
-            staged = run_latex_loop(workdir, tex_source, name)
-            if staged is None:
-                display.warn("  LaTeX aborted — choose an attachment option again.")
-                continue
-            return staged.path, name, True
-        if choice == "4":
-            return None, None, False
-        display.warn("  Enter 1, 2, 3, or 4.")
+            return None, None
+        display.warn("  Enter 1, 2, or 3.")
 
 
 def cmd_send_custom(args):
@@ -413,7 +401,7 @@ def cmd_send_custom(args):
         cadence.append(gap)
         stage_bodies.append(stage_path.read_text(encoding="utf-8"))
 
-    attachment_path, attachment_name, latex_enabled = _choose_custom_attachment(workdir, recipient)
+    attachment_path, attachment_name = _choose_custom_attachment(workdir, recipient)
 
     # Dedup awareness — warn, never block (same as a normal send).
     dedup = domains.check_recipient(conn, recipient, consumer_domains)
@@ -440,7 +428,7 @@ def cmd_send_custom(args):
     stage_recipient(
         conn, campaign=CUSTOM_CAMPAIGN, recipient=recipient, persona="custom",
         cadence=cadence, subject=subject, body=body, stage_bodies=stage_bodies,
-        attachment_path=attachment_path, attachment_name=attachment_name, latex_enabled=latex_enabled,
+        attachment_path=attachment_path, attachment_name=attachment_name,
         archive_dir=archive.archive_dir_from_env(),
     )
     display.success(f"Staged {recipient} (custom send).")
@@ -554,28 +542,15 @@ def _ask_followup_count(campaign, *, read_line=input) -> int:
 
 def _prep_one_recipient(conn, campaign, consumer_domains, values, recipient, archive_dir, *,
                          signature: str, resume_tag=None, read_line=input):
-    chosen_resume_tag = None
-    if campaign.latex_enabled:
-        if resume_tag is not None:  # --resume is a static-résumé knob; latex authors its own
-            display.warn(f"⚠ --resume '{resume_tag}' ignored for latex campaign '{campaign.name}' — "
-                         f"its résumé is compiled per recipient from your pasted source.")
-        tex_source = read_paste(f"\nPaste the LaTeX résumé source for {recipient}")
-        workdir = recipient_workdir(campaign.name, recipient)
-        staged = run_latex_loop(workdir, tex_source, campaign.attachment_name)
-        if staged is None:
-            print("Aborted — nothing staged for this recipient.")
-            return
-        attachment_path = staged.path
-    else:
-        chosen_resume_tag = _select_resume(campaign, forced_tag=resume_tag, read_line=read_line)
-        if chosen_resume_tag is None:  # forced --resume tag not offered by THIS campaign
-            display.error(f"⚠ Campaign '{campaign.name}' doesn't offer résumé '{resume_tag}' "
-                          f"(offers: {list(campaign.resume_paths)}) — skipping this recipient.")
-            return
-        attachment_path = campaign.resume_paths[chosen_resume_tag]
-        if doctor.is_placeholder_pdf(attachment_path):
-            display.warn(f"⚠ {attachment_path} is still the placeholder résumé scaffolded by "
-                         f"onboard-campaign/init — replace it with your real résumé before sending.")
+    chosen_resume_tag = _select_resume(campaign, forced_tag=resume_tag, read_line=read_line)
+    if chosen_resume_tag is None:  # forced --resume tag not offered by THIS campaign
+        display.error(f"⚠ Campaign '{campaign.name}' doesn't offer résumé '{resume_tag}' "
+                      f"(offers: {list(campaign.resume_paths)}) — skipping this recipient.")
+        return
+    attachment_path = campaign.resume_paths[chosen_resume_tag]
+    if doctor.is_placeholder_pdf(attachment_path):
+        display.warn(f"⚠ {attachment_path} is still the placeholder résumé scaffolded — "
+                     f"replace it with your real résumé before sending.")
 
     dedup = domains.check_recipient(conn, recipient, consumer_domains)
     if dedup.hard_warning:
@@ -593,14 +568,14 @@ def _prep_one_recipient(conn, campaign, consumer_domains, values, recipient, arc
         print("Skipped.")
         return
 
-    # Résumé reuse (v1: latex-off campaigns only — see CONTROL_SHEET.md).
+    # Résumé reuse (see CONTROL_SHEET.md).
     # Only offered on the domain SOFT warn (a different person at the same
     # company was already contacted) — never the hard warn (this exact
     # recipient already contacted), and only when the archive actually has
     # a matching entry for this company; otherwise this is a no-op and
     # behavior is byte-for-byte identical to before this feature existed.
     reused_from = None
-    if dedup.soft_warning_contacts and not campaign.latex_enabled:
+    if dedup.soft_warning_contacts:
         matches = archive.find_matches_for_company(archive_dir, values.get("company", ""))
         if matches:
             choice = _offer_resume_reuse(matches, read_line=read_line)
@@ -670,7 +645,6 @@ def _prep_one_recipient(conn, campaign, consumer_domains, values, recipient, arc
         conn, campaign=campaign.name, recipient=recipient, persona=campaign.persona,
         cadence=effective_cadence, subject=subject, body=body, stage_bodies=effective_stage_bodies,
         attachment_path=attachment_path, attachment_name=campaign.attachment_name,
-        latex_enabled=campaign.latex_enabled,
         company=values.get("company", ""), role=values.get("role_catted", ""),
         req_id=values.get("req_id", ""),
         name=values.get(campaign.name_field, "") if campaign.name_field else "",
@@ -700,18 +674,11 @@ def cmd_runner(args):
 
 
 def cmd_sync(args):
-    """The hourly background refresh of the dashboard's Redis-backed GMass-
-    data cache (post-launch feature, slap/gmass_cache.py) — invoked by
-    launchd (see `slap.py plist --job sync` / LAUNCHD.md), same as `runner`
-    is for drains. Always ATTEMPTS a refresh (unlike the dashboard's own
-    on-open fallback, which only refreshes when the cache is actually
-    stale) — that's the entire point of a scheduled job — but still goes
-    through the SAME shared lock as that fallback, so the two can never
-    both run a refresh at once."""
+    """Polls IMAP for replies and delivery-failure bounces and records them —
+    invoked by launchd (see `slap.py plist --job sync` / LAUNCHD.md)."""
     try:
         global_config = load_global_config()
-        consumer_domains = domains.load_consumer_domains(Path(global_config.consumer_domains_file))
-    except (ConfigError, domains.DomainsError) as e:
+    except ConfigError as e:
         display.fail(f"slap: {e}")
         sys.exit(1)
 
@@ -719,28 +686,10 @@ def cmd_sync(args):
         display.fail(f"slap: {smtp.PASSWORD_ENV} is not set — sync needs it to poll IMAP for "
                      f"replies. See .env.example.")
         sys.exit(1)
-    imap_config = _imap_config(global_config)
 
     conn = tracking.connect()
-    redis_client = gmass_cache.redis_client_from_url(global_config.redis_url)
-
-    def do_refresh():
-        return dashboard.compute_gmass_dependent_data(conn, imap_config, consumer_domains)
-
-    try:
-        result = gmass_cache.refresh_with_lock(redis_client, do_refresh)
-    except gmass_cache.RedisUnavailable as e:
-        display.fail(f"slap: Redis unreachable at {global_config.redis_url} ({e}) — "
-                     f"run `slap.py doctor` for details.")
-        sys.exit(1)
-
-    if result is None:
-        display.success("Another refresh was already in progress — skipped, nothing to do.")
-        return
-
-    sr = result["sync_result"]
-    display.success(f"Synced: +{sr['new_replies']} replies, +{sr['new_clicks']} clicks, "
-                     f"+{sr['new_bounces']} bounces. Cache updated.")
+    sr = dashboard.sync_reports(conn, _imap_config(global_config))
+    display.success(f"Synced: +{sr['new_replies']} replies, +{sr['new_bounces']} bounces.")
     for err in sr["errors"]:
         display.error(f"  sync error: {err}")
 
@@ -847,22 +796,6 @@ def cmd_doctor(args):
     if doctor.print_report(global_config):
         display.success("\nAll checks passed.")
     else:
-        sys.exit(1)
-
-
-def cmd_init(args):
-    try:
-        init.run_init()
-    except init.InitError as e:
-        display.fail(f"slap init: {e}")
-        sys.exit(1)
-
-
-def cmd_onboard_campaign(args):
-    try:
-        onboard.run_onboard_campaign()
-    except onboard.OnboardError as e:
-        display.fail(f"slap onboard-campaign: {e}")
         sys.exit(1)
 
 
@@ -1176,22 +1109,6 @@ def cmd_bounced(args):
         try:
             resend_bounced(conn, original_recipient=recipient, corrected_email=corrected,
                             archive_dir=archive_dir)
-        except AmbiguousArchiveChoice as e:
-            # The workdir's own compiled PDF is gone (cleaned up) but the
-            # archive has candidate(s) for this company — offer the exact
-            # same numbered picker _prep_one_recipient's résumé-reuse flow
-            # already uses, rather than silently guessing one (see
-            # resend_bounced's own docstring for why it never auto-picks).
-            choice = _offer_resume_reuse(e.matches)
-            if choice is None:
-                display.error(f"⚠ Could not resend for {recipient}: no résumé chosen, nothing staged.")
-                continue
-            try:
-                resend_bounced(conn, original_recipient=recipient, corrected_email=corrected,
-                                archive_dir=archive_dir, archive_choice=choice)
-            except QueueError as e2:
-                display.error(f"⚠ Could not resend for {recipient}: {e2}")
-                continue
         except QueueError as e:
             display.error(f"⚠ Could not resend for {recipient}: {e}")
             continue
@@ -1199,7 +1116,7 @@ def cmd_bounced(args):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="Personal cold job-outreach CLI over GMass.")
+    parser = argparse.ArgumentParser(description="Personal cold job-outreach CLI over Gmail SMTP + IMAP.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("list", help="List auto-discovered campaigns").set_defaults(func=cmd_list)
@@ -1226,12 +1143,6 @@ def build_parser():
     p_doctor.add_argument("--confirm", action="store_true",
                           help="With --prune-archive: actually delete (default is dry run)")
     p_doctor.set_defaults(func=cmd_doctor)
-    sub.add_parser(
-        "init", help="Interactive installer — config.yaml, .env, schedule, DB, launchd"
-    ).set_defaults(func=cmd_init)
-    sub.add_parser(
-        "onboard-campaign", help="Interactive wizard to scaffold a new campaigns/<name>/ folder"
-    ).set_defaults(func=cmd_onboard_campaign)
     sub.add_parser("domains", help="Regenerate/print the domain index").set_defaults(func=cmd_domains)
     sub.add_parser("rebuild", help="Rebuild the recipients cache from events").set_defaults(func=cmd_rebuild)
 
@@ -1240,7 +1151,7 @@ def build_parser():
     )
     p_interaction.add_argument("recipient")
     p_interaction.add_argument("--channel", choices=["linkedin-reply", "followed-up"], required=True,
-                                help="linkedin-reply: mark replied-on-LinkedIn and HALT GMass outreach "
+                                help="linkedin-reply: mark replied-on-LinkedIn and stop the outreach "
                                      "(status linkedin-gate; one-way, like Stop); followed-up: reset the reminder timer")
     p_interaction.add_argument("--off", action="store_true",
                                 help="(deprecated) linkedin-reply is a one-way gate and can't be cleared")
@@ -1263,7 +1174,7 @@ def build_parser():
         "runner", help="Unattended drain — invoked by launchd, see LAUNCHD.md"
     ).set_defaults(func=cmd_runner)
     sub.add_parser(
-        "sync", help="Hourly GMass-data cache refresh — invoked by launchd, see LAUNCHD.md"
+        "sync", help="Poll IMAP for replies and bounces now (optionally hourly via launchd, see LAUNCHD.md)"
     ).set_defaults(func=cmd_sync)
 
     p_plist = sub.add_parser(
@@ -1274,7 +1185,7 @@ def build_parser():
     p_plist.set_defaults(func=cmd_plist)
 
     p_cleanup = sub.add_parser(
-        "cleanup", help="Delete stale compiled PDFs for done/dead/no-reply recipients (dry run by default)"
+        "cleanup", help="Delete stale staged résumé copies for done/dead/no-reply recipients (dry run by default)"
     )
     p_cleanup.add_argument("--confirm", action="store_true", help="Actually delete (default is dry run)")
     p_cleanup.add_argument("--min-days-idle", type=int, default=DEFAULT_MIN_DAYS_IDLE, dest="min_days_idle",

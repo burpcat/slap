@@ -11,7 +11,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 import slap_mcp
 from slap import runner, smtp, tracking
 from slap.config import load_global_config
-from slap.latex import recipient_workdir
+from slap.queue import recipient_workdir
 from slap.queue import load_manifest
 
 CONFIG = """
@@ -35,7 +35,7 @@ references_dir: refs
 CAMPAIGN = """
 persona: hiring_manager
 cadence: [1, 2]
-latex: { enabled: false, attachment_name: Resume.pdf }
+attachment_name: Resume.pdf
 name_field: name
 fields:
   - { key: email,       label: Email }
@@ -54,6 +54,7 @@ CONTACT = "hm+slaptest1@gmail.com"
 def repo(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv(smtp.PASSWORD_ENV, "app-password")
+    monkeypatch.setattr(slap_mcp, "_seen", {"index": False, "jds": set()})  # a fresh chat per test
     (tmp_path / "config.yaml").write_text(CONFIG)
     (tmp_path / "consumer_domains.txt").write_text("gmail.com\n")
     (tmp_path / "docs").mkdir()
@@ -62,6 +63,9 @@ def repo(tmp_path, monkeypatch):
     (tmp_path / "refs").mkdir()
     (tmp_path / "refs" / "star.json").write_text(json.dumps({"experiences": [
         {"id": "s1", "title": "Shipped X", "tags": ["llm"], "core": "passes through"}]}))
+    (tmp_path / "refs" / "slap-rules.yaml").write_text(  # the owner's private rules (made up here)
+        "rules: |\n  Never call yourself a wizard.\n"
+        "banned:\n  - pattern: '\\bwizard\\b'\n    why: '\"wizard\": say what you built'\n")
     camp = tmp_path / "campaigns" / "test-hm"
     camp.mkdir(parents=True)
     (camp / "campaign.yaml").write_text(CAMPAIGN)
@@ -103,7 +107,7 @@ def test_application_is_the_current_one_and_only_one(repo):
     app = slap_mcp.slap_application(lead_id)
     assert app["company"] == "Acme" and app["status"].startswith("not applied")
     assert [f["key"] for f in app["drop_fields"]] == ["role_catted", "company", "why_line", "signal"]
-    assert app["stars"] == [{"id": "s1", "title": "Shipped X", "tags": ["llm"]}]
+    assert app["stars"] == slap_mcp.INDEX_SENT  # the first capture already sent it this chat
     assert app["email_preview"]["missing"] == ["why_line"]
     assert app["warnings"] == []
     assert "jobs.lever.co/other" not in json.dumps(app)  # nothing about the other application
@@ -313,5 +317,74 @@ def test_staged_reach_out_sends_on_the_next_drain(repo):
 
 def test_stars_pass_through_and_reject_unknown(repo):
     assert slap_mcp.slap_stars(["s1"])[0]["core"] == "passes through"
+    star = repo / "refs" / "star.json"
+    data = json.loads(star.read_text())
+    data["experiences"][0]["permutations"] = [{"order": "S-T-A-R", "text": "..."}]
+    star.write_text(json.dumps(data))
+    assert "permutations" not in slap_mcp.slap_stars(["s1"])[0]
     with pytest.raises(ToolError, match="unknown STAR"):
         slap_mcp.slap_stars(["nope"])
+
+
+def test_index_and_jd_go_out_once_per_chat(repo):
+    _, lead_id = _capture()
+    app = slap_mcp.slap_application(lead_id)
+    assert app["stars"] == slap_mcp.INDEX_SENT and app["jd"] == slap_mcp.JD_SENT  # capture already sent both
+    again = slap_mcp.slap_application(lead_id, include_jd=True, include_index=True)
+    assert again["jd"] == "Build agents" and again["stars"][0]["id"] == "s1"
+
+    slap_mcp._seen.update(index=False, jds=set())  # a new chat on the same application
+    fresh = slap_mcp.slap_application(lead_id)
+    assert fresh["jd"] == "Build agents" and fresh["stars"][0]["id"] == "s1"
+    assert slap_mcp.slap_application(lead_id)["jd"] == slap_mcp.JD_SENT
+
+
+def test_resume_suggestion_when_no_resume_is_set(repo):
+    star = repo / "refs" / "star.json"
+    data = json.loads(star.read_text())
+    data["resumes"] = {
+        "resume-a": {"keywords": ["Temporal", "durable execution"], "target_roles": ["Platform Engineer"],
+                     "avoid_for": ["BI roles"]},
+        "resume-b": {"keywords": ["dbt", "Snowflake"], "target_roles": ["Data Engineer"], "avoid_for": []},
+    }
+    star.write_text(json.dumps(data))
+    app = slap_mcp.slap_capture(JOB, jd="We run Temporal for durable execution", company="Acme",
+                                campaign="test-hm")
+    s = app["resume_suggestion"]
+    assert s["suggested"] == "resume-a" and s["scores"][0]["matched"] == ["Temporal", "durable execution"]
+    assert s["close"] is False and s["avoid_for"] == ["BI roles"]
+    assert "resume_suggestion" not in slap_mcp.slap_capture(JOB, resume="resume-b")  # once chosen, no hint
+
+
+def test_followups_option_keeps_only_the_first_n(repo):
+    _, lead_id = _capture()
+    slap_mcp.slap_save_drop(lead_id, DROP)
+    with pytest.raises(ToolError, match="followups must be 0 to 2"):
+        _apply(lead_id, followups=3)
+    assert _apply(lead_id, followups=1)["status"] == "staged"
+    manifest = load_manifest(recipient_workdir("test-hm", CONTACT))
+    assert manifest["cadence"] == [1] and manifest["stage_bodies"] == ["Bump Sam"]
+
+
+def test_saving_a_drop_returns_mechanical_checks(repo):
+    _, lead_id = _capture()
+    assert slap_mcp.slap_save_drop(lead_id, DROP)["checks"] == []
+    out = slap_mcp.slap_save_drop(lead_id, {"why_line": "As the data wizard I cut cost 52% — seamlessly."})
+    assert 'why_line: "wizard": say what you built' in out["checks"]  # from the private rules file
+    assert any('"52%" is not in star.json' in c for c in out["checks"])
+    assert any("em dash" in c for c in out["checks"])
+
+
+def test_private_writing_rules_go_out_once_with_the_index(repo):
+    app = slap_mcp.slap_capture(JOB, jd="Build agents", company="Acme", campaign="test-hm")
+    assert app["writing_rules"] == "Never call yourself a wizard.\n"
+    assert slap_mcp.slap_application()["writing_rules"] == slap_mcp.INDEX_SENT
+    assert slap_mcp.slap_application(include_index=True)["writing_rules"].startswith("Never call")
+
+
+def test_missing_rules_file_is_named_not_fatal(repo):
+    (repo / "refs" / "slap-rules.yaml").unlink()
+    _, lead_id = _capture()
+    assert slap_mcp.slap_application(lead_id, include_index=True)["writing_rules"].startswith("none: ")
+    checks = slap_mcp.slap_save_drop(lead_id, DROP)["checks"]
+    assert len(checks) == 1 and checks[0].startswith("personal claim checks skipped: ")

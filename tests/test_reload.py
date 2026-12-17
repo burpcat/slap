@@ -26,7 +26,7 @@ feature added them):
 import shutil
 
 from slap.config import GlobalConfig, ScheduleConfig
-from slap.latex import recipient_workdir as _recipient_workdir
+from slap.queue import recipient_workdir as _recipient_workdir
 from slap.queue import load_manifest, stage_recipient
 from slap.reload import apply_changes, load_failures, scan, write_failures
 from slap.tracking import append_event, connect
@@ -66,9 +66,7 @@ def write_campaign(tmp_path, name="coldpost", *, initial_txt=None, stage_bodies=
     (campaign_dir / "campaign.yaml").write_text(
         "persona: recruiter\n"
         f"cadence: {cadence}\n"
-        "latex:\n"
-        "  enabled: false\n"
-        "  attachment_name: resume.pdf\n"
+        "attachment_name: resume.pdf\n"
         "resumes: [default]\n"
         "fields:\n" + fields_yaml
     )
@@ -94,7 +92,7 @@ def stage_one(conn, tmp_path, *, recipient="jane@acme.com", campaign="coldpost",
         conn, campaign=campaign, recipient=recipient, persona="recruiter", cadence=[2, 3, 5],
         subject=subject, body=body,
         stage_bodies=stage_bodies or ["Following up 1", "Following up 2", "Following up 3"],
-        attachment_path=attachment, attachment_name="resume.pdf", latex_enabled=False,
+        attachment_path=attachment, attachment_name="resume.pdf",
         workdir_root=workdir_root, field_values=field_values,
     )
 
@@ -199,9 +197,7 @@ def test_scan_missing_placeholder_fails_only_that_recipient(tmp_path):
     (campaigns_dir / "coldpost" / "campaign.yaml").write_text(
         "persona: recruiter\n"
         "cadence: [2, 4, 6]\n"
-        "latex:\n"
-        "  enabled: false\n"
-        "  attachment_name: resume.pdf\n"
+        "attachment_name: resume.pdf\n"
         "resumes: [default]\n"
         "fields:\n" + DEFAULT_FIELDS_YAML + "  - { key: special_note, label: Special note, optional: true }\n"
     )

@@ -132,7 +132,7 @@ def test_archive_resume_non_directory_warns_and_returns_none(tmp_path, capsys):
 
 def test_archive_resume_warns_when_role_is_empty_but_still_archives(tmp_path, capsys):
     # Regression for a campaign whose fields don't line up with 'role_catted'
-    # (e.g. slap/init.py's scaffolded example campaign uses 'role' instead) —
+    # (e.g. a scaffolded example campaign uses 'role' instead) —
     # must warn instead of silently producing an uninformative filename.
     archive_dir = tmp_path / "archive"
     archive_dir.mkdir()

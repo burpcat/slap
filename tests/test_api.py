@@ -1,13 +1,12 @@
 """Tests for the JSON API layer (slap/api.py), registered onto the same
 Flask app create_app() (slap/dashboard.py) already builds for the Jinja
-routes. Mirrors tests/test_dashboard.py's fixtures (FakeRedis,
-make_global_config, _ImmediateThread, the `app` fixture) rather than
+routes. Mirrors tests/test_dashboard.py's fixtures (make_global_config,
+the `app` fixture) rather than
 importing them cross-module, so this file stays self-contained and doesn't
 couple to test_dashboard.py's own internals.
 """
 import json
 import threading
-import time
 import urllib.error
 import urllib.request
 from datetime import date, timedelta
@@ -16,63 +15,10 @@ from unittest.mock import patch
 import pytest
 from werkzeug.serving import make_server
 
-import redis as redis_lib
-
 from slap.config import GlobalConfig, ScheduleConfig
-from slap import gmass_cache
 from slap.dashboard import create_app
 from slap.queue import stage_recipient
 from slap.tracking import append_event, connect
-
-
-class FakeRedis:
-    """Same minimal in-memory Redis stand-in as test_dashboard.py's."""
-    def __init__(self):
-        self._store = {}
-
-    def ping(self):
-        return True
-
-    def get(self, key):
-        return self._store.get(key)
-
-    def set(self, key, value, *, ex=None, nx=False):
-        if nx and key in self._store:
-            return None
-        self._store[key] = value
-        return True
-
-    def delete(self, key):
-        self._store.pop(key, None)
-
-
-class FakeRedisDown:
-    def _raise(self, *a, **k):
-        raise redis_lib.exceptions.ConnectionError("simulated: redis unreachable")
-
-    def ping(self):
-        self._raise()
-
-    def get(self, key):
-        self._raise()
-
-    def set(self, key, value, *, ex=None, nx=False):
-        self._raise()
-
-    def delete(self, key):
-        self._raise()
-
-
-class _ImmediateThread:
-    """threading.Thread stand-in that runs synchronously on .start() — see
-    test_dashboard.py's identical fixture for the full reasoning."""
-    def __init__(self, target=None, args=(), kwargs=None, daemon=None):
-        self._target = target
-        self._args = args
-        self._kwargs = kwargs or {}
-
-    def start(self):
-        self._target(*self._args, **self._kwargs)
 
 
 def make_global_config(*, daily_cap=500, weekly_target=None):
@@ -108,7 +54,7 @@ def stage_and_bounce(conn, tmp_path, *, recipient, campaign="c", company=""):
     stage_recipient(
         conn, campaign=campaign, recipient=recipient, persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Resume.pdf", latex_enabled=True, company=company,
+        attachment_path=attachment, attachment_name="Resume.pdf", company=company,
     )
     append_event(conn, type="sent", recipient=recipient, campaign=campaign, stage=0, gmass_campaign_id="1")
     append_event(conn, type="bounce", recipient=recipient, campaign=campaign,
@@ -118,15 +64,9 @@ def stage_and_bounce(conn, tmp_path, *, recipient, campaign="c", company=""):
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # today_strip()/discover_campaigns() read cwd
-    # Runs get_gmass_dependent_data's background refresh synchronously, same
-    # as test_dashboard.py's `app` fixture, so every assertion below sees a
-    # deterministic, already-refreshed cache rather than racing a daemon
-    # thread.
-    monkeypatch.setattr("slap.dashboard.threading.Thread", _ImmediateThread)
     db_path = tmp_path / "test.db"
     connect(db_path).close()
-    flask_app = create_app(db_path, make_global_config(), consumer_domains=set(), imap_config="fake-imap",
-                            redis_client=FakeRedis())
+    flask_app = create_app(db_path, make_global_config(), consumer_domains=set(), imap_config="fake-imap")
     flask_app.db_path = db_path
     return flask_app
 
@@ -456,20 +396,11 @@ def test_api_hide_and_unhide_warm_but_silent(app, tmp_path):
     conn.close()
 
     client = app.test_client()
-    with patch("slap.dashboard.ingest_replies", return_value=0):
-        # First load: no cache yet -- renders an honest empty state while a
-        # (synchronous, in this fixture) background refresh populates it.
-        # Second load: reads that now-fresh cache. Same two-request pattern
-        # test_dashboard.py's own cache tests use (see e.g.
-        # test_create_app_index_bounces_widget_shows_real_reason_text).
-        client.get("/api/engagement")
-
     resp = client.post("/api/warm-but-silent/a@x.com/hide")
     assert resp.status_code == 200
     assert resp.get_json() == {"ok": True}
 
-    with patch("slap.dashboard.ingest_replies", return_value=0):
-        hidden = client.get("/api/engagement").get_json()
+    hidden = client.get("/api/engagement").get_json()
     assert hidden["warm_but_silent_hidden_count"] == 1
     assert hidden["warm_but_silent"] == []
 
@@ -477,28 +408,22 @@ def test_api_hide_and_unhide_warm_but_silent(app, tmp_path):
     assert resp.status_code == 200
     assert resp.get_json() == {"ok": True}
 
-    with patch("slap.dashboard.ingest_replies", return_value=0):
-        unhidden = client.get("/api/engagement?show_hidden=1").get_json()
+    unhidden = client.get("/api/engagement?show_hidden=1").get_json()
     assert unhidden["warm_but_silent_hidden_count"] == 0
 
 
-def test_api_refresh_ok(app):
-    resp = app.test_client().post("/api/refresh")
+def test_api_refresh_polls_imap_synchronously_and_banner_reports_it(app):
+    client = app.test_client()
+    with patch("slap.dashboard.ingest_replies", return_value=2), \
+            patch("slap.dashboard.ingest_bounces", return_value=1):
+        resp = client.post("/api/refresh")
+    body = resp.get_json()
     assert resp.status_code == 200
-    assert resp.get_json() == {"ok": True}
-
-
-def test_api_refresh_redis_unavailable(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("slap.dashboard.threading.Thread", _ImmediateThread)
-    db_path = tmp_path / "test.db"
-    connect(db_path).close()
-    down_app = create_app(db_path, make_global_config(), consumer_domains=set(), imap_config="fake-imap",
-                           redis_client=FakeRedisDown())
-
-    resp = down_app.test_client().post("/api/refresh")
-    assert resp.status_code == 200
-    assert resp.get_json() == {"ok": False, "reason": "redis_unavailable"}
+    assert body["ok"] is True
+    assert (body["new_replies"], body["new_bounces"], body["errors"]) == (2, 1, [])
+    status = client.get("/api/sync-status").get_json()
+    assert status["cache_status"] == "fresh"
+    assert status["sync_result"]["new_replies"] == 2
 
 
 # --- threaded-server regression (same class of bug as test_dashboard.py's) --
@@ -517,35 +442,24 @@ def test_api_survives_real_concurrent_request_threads(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     db_path = tmp_path / "test.db"
     connect(db_path).close()
-    app = create_app(db_path, make_global_config(), consumer_domains=set(), imap_config="fake-imap",
-                      redis_client=FakeRedis())
+    app = create_app(db_path, make_global_config(), consumer_domains=set(), imap_config="fake-imap")
 
-    with patch("slap.dashboard.ingest_replies", return_value=0):
-        server = make_server("127.0.0.1", 0, app, threaded=True)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            statuses = []
-            for _ in range(5):
-                try:
-                    resp = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/home")
-                    statuses.append(resp.status)
-                except urllib.error.HTTPError as e:
-                    statuses.append(e.code)
-            assert statuses == [200, 200, 200, 200, 200]
-        finally:
-            server.shutdown()
-            thread.join()
-
-        deadline = time.monotonic() + 5
-        cached = None
-        while time.monotonic() < deadline:
-            cached = gmass_cache.read_cache(app.redis_client)
-            if cached is not None:
-                break
-            time.sleep(0.05)
-        assert cached is not None, "no background refresh completed within 5s — possible swallowed cross-thread error"
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        statuses = []
+        for _ in range(5):
+            try:
+                resp = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/home")
+                statuses.append(resp.status)
+            except urllib.error.HTTPError as e:
+                statuses.append(e.code)
+        assert statuses == [200, 200, 200, 200, 200]
+    finally:
+        server.shutdown()
+        thread.join()
 
 
 # --- interaction endpoints: LinkedIn-replied + followed-up ------------------
@@ -689,7 +603,7 @@ def test_api_companies_index_and_timeline(app):
     from datetime import datetime, timedelta, timezone
     from slap import leads
     conn = connect(app.db_path)
-    t0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    t0 = datetime.now(timezone.utc)  # leads are captured "now"; emails come after
     lead_id, _ = leads.capture(conn, url="https://jobs.lever.co/acme/1", jd="JD", company="Acme", role="ml eng")
     leads.mark_applied(conn, lead_id, resume="ai")
     append_event(conn, type="queued", recipient="jane@acme.com", campaign="hm", stage=0,

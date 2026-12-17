@@ -43,20 +43,26 @@ whole feature that isn't fully proven.
 from __future__ import annotations
 
 import json
-import shutil
 from datetime import date, datetime
 from pathlib import Path
 
 from slap import archive, display, stages
-from slap.latex import WORKDIR_ROOT, recipient_workdir
 from slap.tracking import append_event
 
 MANIFEST_NAME = "staged.json"
+WORKDIR_ROOT = Path("workdir")
+
+
+def recipient_workdir(campaign: str, recipient: str, *, root: Path = WORKDIR_ROOT) -> Path:
+    """workdir/<campaign>/<recipient>/ — namespaced per recipient."""
+    workdir = root / campaign / recipient
+    workdir.mkdir(parents=True, exist_ok=True)
+    return workdir
 
 
 def stage_recipient(conn, *, campaign: str, recipient: str, persona: str, cadence: list,
                      subject: str, body: str, stage_bodies: list,
-                     attachment_path: Path, attachment_name: str, latex_enabled: bool,
+                     attachment_path: Path, attachment_name: str,
                      company: str = "", role: str = "", req_id: str = "", name: str = "",
                      archive_dir: Path = None,
                      when: date = None, workdir_root: Path = WORKDIR_ROOT, extra_meta: dict = None,
@@ -64,22 +70,14 @@ def stage_recipient(conn, *, campaign: str, recipient: str, persona: str, cadenc
     """Write the queued event + staged manifest for one recipient (does not
     send). Returns the recipient's workdir.
 
-    latex_enabled recipients genuinely have a per-recipient attachment (the
-    freshly compiled PDF the LaTeX loop, step 8, already staged in place) —
-    that's real per-recipient state, so it stays copied into the workdir.
-
-    Static (latex-disabled) recipients all share the exact same campaign
-    resume.pdf — copying it into every recipient's workdir would be false
-    per-recipient state (identical bytes duplicated once per send, forever).
-    Instead the manifest records `attachment_source`, the shared file's own
-    path in campaigns/<name>/ — the runner reads bytes from there directly
-    at drain time (see runner._send_one), no per-recipient copy at all.
+    Recipients sharing a campaign résumé would otherwise duplicate identical
+    bytes into every workdir, so the manifest records `attachment_source`, the
+    file's own path — the runner reads bytes from there directly at drain
+    time (see runner._send_one), no per-recipient copy at all.
 
     `archive_dir` (None unless the owner set RESUME_ARCHIVE_DIR, see
-    slap.archive) points a symlink at whichever of the two files above is
-    THIS recipient's real, final attachment — this is the one place that
-    distinction is already resolved, so archiving hooks in here rather than
-    re-deriving it at the call site. Never allowed to fail this function or
+    slap.archive) points a symlink at THIS recipient's real, final
+    attachment. Never allowed to fail this function or
     this recipient's staging: a broken/missing archive dir only warns (see
     slap.archive's own docstring), and any unexpected error is caught here
     too, matching the one-recipient-blast-radius guarantee used everywhere
@@ -134,18 +132,10 @@ def stage_recipient(conn, *, campaign: str, recipient: str, persona: str, cadenc
     failure reason, not a crash)."""
     workdir = recipient_workdir(campaign, recipient, root=workdir_root)
 
-    if latex_enabled:
-        staged_attachment = workdir / attachment_name
-        if attachment_path.resolve() != staged_attachment.resolve():
-            shutil.copyfile(attachment_path, staged_attachment)
-        attachment_source = None  # None means "read from workdir/attachment_name"
-        real_attachment_path = staged_attachment
-    elif attachment_path is None:
-        # No-attachment send (`slap.py send custom` mode 4): `attachment_name`
-        # is also None, and that None is the sentinel _send_one keys on to send
-        # with no attachment at all (attachment_source=None here does NOT mean
-        # "read from workdir" as it does for latex — attachment_name being None
-        # is what disambiguates the two). Nothing to archive.
+    if attachment_path is None:
+        # No-attachment send (`slap.py send custom`): `attachment_name` is also
+        # None, and that None is the sentinel _send_one keys on to send with no
+        # attachment at all. Nothing to archive.
         attachment_source = None
         real_attachment_path = None
     else:
@@ -180,23 +170,8 @@ class QueueError(Exception):
     """Raised on fail-loud queue-module misuse (e.g. nothing recoverable to resend)."""
 
 
-class AmbiguousArchiveChoice(QueueError):
-    """Raised by resend_bounced() when résumé-archive matches exist for the
-    bounced recipient's company but none was explicitly chosen via
-    `archive_choice` (see that function's own docstring for why it never
-    auto-picks one, even when there's only one match). Carries `matches` so
-    a caller that CAN prompt (the `bounced` CLI command, via the same
-    _offer_resume_reuse picker slap.py's normal send flow already uses) can
-    offer them and retry with a real choice. A caller that can't prompt
-    (the dashboard route) still gets a clear, fail-loud message via the
-    `QueueError` base class."""
-    def __init__(self, message: str, matches: list):
-        super().__init__(message)
-        self.matches = matches
-
-
 def resend_bounced(conn, *, original_recipient: str, corrected_email: str,
-                    archive_dir: Path = None, archive_choice: Path = None,
+                    archive_dir: Path = None,
                     workdir_root: Path = WORKDIR_ROOT, when: date = None) -> Path:
     """Bounce remediation (post-launch): recovers a bounced recipient's exact
     staged send and re-stages it for `corrected_email` as a brand-new
@@ -209,37 +184,13 @@ def resend_bounced(conn, *, original_recipient: str, corrected_email: str,
     `extra_meta`) so the correction stays traceable back to the original
     bounce — see slap.dashboard.reachouts_rows() for how this surfaces.
 
-    Recoverability (investigated before building this): `staged.json` (this
-    recipient's manifest — subject/body/stage_bodies/cadence/persona/
-    attachment, already template-filled) and the original `queued` event's
-    meta (company/role/req_id) are NEVER deleted by anything in this app —
-    slap.cleanup only ever unlinks the compiled PDF and its `.hash` sidecar,
-    never the manifest, never resume.tex, never the workdir itself. So both
-    survive indefinitely and this never needs the owner to re-paste the
-    original drop. The one thing that CAN be missing is the per-recipient
-    compiled PDF itself, for a latex-enabled campaign that's since been
-    cleaned up (bounced + idle past cleanup's min_days_idle and not covered
-    by a live archive symlink) — this tries, in order: (1) the original
-    recipient's own workdir copy, (2) `archive_choice` if the caller already
-    resolved one (see below), (3) fail loud, telling the owner to re-paste
-    the LaTeX source via a normal `send` instead — never guessing or
-    fabricating an attachment. A static (latex-disabled) campaign's
-    `attachment_source` points at the shared campaigns/<name>/resume.pdf,
-    which cleanup never touches at all, so it's always there.
-
-    `archive_choice` (an archive.py symlink entry) is the caller's own,
-    already-made pick of WHICH résumé-archive match to reuse — this function
-    never auto-picks one itself, even when there's exactly one match: the
-    original résumé-reuse feature (slap.py's `_offer_resume_reuse`) always
-    puts a real choice in front of the owner first (a company can have
-    several archived résumés for different roles; "the only match found" is
-    still a guess, not a confirmed choice). When the workdir PDF is missing
-    and `archive_choice` isn't given, this fails loud instead, listing
-    whatever matches archive.find_matches_for_company() found so the caller
-    can re-invoke with one explicitly chosen — the CLI's `bounced` command
-    does this via the same interactive picker `_offer_resume_reuse` already
-    provides; the dashboard route (which can't prompt) surfaces the same
-    fail-loud message rather than silently guessing.
+    Recoverability: `staged.json` (this recipient's manifest — subject/body/
+    stage_bodies/cadence/persona/attachment, already template-filled) and the
+    original `queued` event's meta (company/role/req_id) are never deleted by
+    anything in this app, so this never needs the owner to re-paste the
+    original drop. The attachment is the manifest's `attachment_source` (the
+    shared campaign résumé); a manifest with no source and no
+    `attachment_name` was a no-attachment send and is re-staged the same way.
 
     Deliberately does NOT run the dedup check itself — same division of
     responsibility stage_recipient() already has with ITS caller
@@ -276,39 +227,20 @@ def resend_bounced(conn, *, original_recipient: str, corrected_email: str,
     company, role, req_id = drop_meta.get("company", ""), drop_meta.get("role", ""), drop_meta.get("req_id", "")
     name = drop_meta.get("name", "")
 
-    latex_enabled = manifest.get("attachment_source") is None
-    if not latex_enabled:
+    if manifest.get("attachment_source"):
         attachment_path = Path(manifest["attachment_source"])
+    elif attachment_name is None:
+        attachment_path = None
     else:
-        candidate = original_workdir / attachment_name
-        if candidate.exists():
-            attachment_path = candidate
-        elif archive_choice is not None:
-            corrected_workdir = recipient_workdir(campaign, corrected_email, root=workdir_root)
-            try:
-                attachment_path = archive.copy_reused_resume(archive_choice, corrected_workdir, attachment_name)
-            except archive.ArchiveError as e:
-                raise QueueError(f"could not reuse {archive_choice.name} for {corrected_email}: {e}") from e
-        else:
-            matches = archive.find_matches_for_company(archive_dir, company) if archive_dir else []
-            if not matches:
-                raise QueueError(
-                    f"no compiled résumé left for {original_recipient!r} (already cleaned up) and no "
-                    f"résumé-archive match for company {company!r} — re-paste the LaTeX source via a normal "
-                    f"`send` to {campaign!r} for {corrected_email} instead"
-                )
-            names = ", ".join(m.name for m in matches)
-            raise AmbiguousArchiveChoice(
-                f"no compiled résumé left for {original_recipient!r} (already cleaned up) — "
-                f"{len(matches)} résumé-archive match(es) for company {company!r} found ({names}) but none "
-                f"chosen; re-invoke with archive_choice set to one of them",
-                matches=matches,
-            )
+        raise QueueError(
+            f"{original_recipient!r} was staged with a legacy per-recipient compiled "
+            f"attachment — nothing to resend it from"
+        )
 
     return stage_recipient(
         conn, campaign=campaign, recipient=corrected_email, persona=persona, cadence=cadence,
         subject=subject, body=body, stage_bodies=stage_bodies, attachment_path=attachment_path,
-        attachment_name=attachment_name, latex_enabled=latex_enabled, company=company, role=role,
+        attachment_name=attachment_name, company=company, role=role,
         req_id=req_id, name=name, archive_dir=archive_dir, when=when, workdir_root=workdir_root,
         extra_meta={"corrected_from": original_recipient},
         # Carries the original recipient's own field_values through (if

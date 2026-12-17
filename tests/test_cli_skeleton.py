@@ -19,7 +19,7 @@ from pathlib import Path
 
 SLAP_PY = Path(__file__).resolve().parent.parent / "slap.py"
 ALL_COMMANDS = ["list", "send", "dashboard", "doctor", "domains", "rebuild", "runner", "sync",
-                "cleanup", "plist", "init", "onboard-campaign", "template-reload", "bounced"]
+                "cleanup", "plist", "template-reload", "bounced"]
 
 
 def run(*args, cwd=None, env=None, input=None):
@@ -111,7 +111,7 @@ def test_send_fails_loud_when_doctor_preflight_fails(tmp_path):
     campaign.mkdir(parents=True)
     (campaign / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: r.pdf }\n"
+        "attachment_name: r.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n  - { key: email, label: Email }\n"
     )
@@ -150,7 +150,7 @@ def test_send_never_leaks_ansi_into_the_staged_message_even_with_color_forced(tm
     campaign.mkdir(parents=True)
     (campaign / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: r.pdf }\n"
+        "attachment_name: r.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n  - { key: email, label: Email }\n  - { key: company, label: Company }\n"
     )
@@ -210,7 +210,7 @@ def _setup_three_field_campaign(tmp_path):
     campaign.mkdir(parents=True)
     (campaign / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: r.pdf }\n"
+        "attachment_name: r.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n"
         "  - { key: email, label: Email }\n"
@@ -282,7 +282,7 @@ def _setup_second_campaign(tmp_path, name="warmpost"):
     campaign.mkdir(parents=True)
     (campaign / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: r2.pdf }\n"
+        "attachment_name: r2.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n  - { key: email, label: Email }\n  - { key: company, label: Company }\n"
     )
@@ -366,7 +366,7 @@ def _setup_two_resume_campaign(tmp_path):
     campaign.mkdir(parents=True)
     (campaign / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: AvinashArutla.pdf }\n"
+        "attachment_name: AvinashArutla.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default, alt]\n"
         "fields:\n  - { key: email, label: Email }\n  - { key: company, label: Company }\n"
     )
@@ -410,7 +410,7 @@ def test_send_resume_tag_not_offered_by_locked_campaign_fails_loud(tmp_path):
     _setup_two_resume_campaign(tmp_path)
     (tmp_path / "campaigns" / "coldpost" / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: AvinashArutla.pdf }\n"
+        "attachment_name: AvinashArutla.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [alt]\n"
         "fields:\n  - { key: email, label: Email }\n  - { key: company, label: Company }\n"
     )
@@ -495,7 +495,7 @@ def test_doctor_reports_campaign_attachment_issues(tmp_path):
     broken.mkdir(parents=True)
     (broken / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: r.pdf }\n"
+        "attachment_name: r.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n  - { key: email, label: Email }\n"
     )
@@ -541,7 +541,7 @@ def test_runner_skips_draining_on_an_inactive_day(tmp_path):
 
 
 def test_sync_fails_loud_without_config(tmp_path):
-    # Must fail during load_global_config, before ever reaching Redis/GMass.
+    # Must fail during load_global_config, before ever reaching IMAP.
     result = run("sync", cwd=tmp_path)
     assert result.returncode != 0
     assert "config.yaml" in result.stderr
@@ -568,30 +568,6 @@ def test_sync_fails_loud_without_app_password(tmp_path):
     result = run("sync", cwd=tmp_path, env=env)
     assert result.returncode != 0
     assert "GMAIL_APP_PASSWORD" in result.stderr
-
-
-def test_sync_fails_loud_when_redis_unreachable(tmp_path):
-    # No real Redis server in this test environment — a genuinely
-    # unreachable address (nothing listens on this port) proves the whole
-    # point of this feature's short connect timeout: fails fast, not a
-    # hang. Real GMass polling is never reached either way (Redis is
-    # checked/locked before compute_gmass_dependent_data runs).
-    config_text = (
-        (Path(__file__).resolve().parent.parent / "config.yaml.example")
-        .read_text()
-        .replace("<Owner Name>", "Test Owner")
-        + "\nredis:\n  url: redis://127.0.0.1:16399/0\n"
-    )
-    (tmp_path / "config.yaml").write_text(config_text)
-    (tmp_path / "consumer_domains.txt").write_text(
-        (Path(__file__).resolve().parent.parent / "consumer_domains.txt").read_text()
-    )
-    # App password present so the run gets PAST the creds check and reaches the
-    # Redis connect (which is the actual thing under test here).
-    env = {**os.environ, "GMAIL_APP_PASSWORD": "fake-app-password"}
-    result = run("sync", cwd=tmp_path, env=env)
-    assert result.returncode != 0
-    assert "Redis unreachable" in result.stderr
 
 
 def test_plist_fails_loud_without_config(tmp_path):
@@ -696,7 +672,7 @@ def test_list_reports_broken_campaign_inline_and_continues(tmp_path):
     good.mkdir(parents=True)
     (good / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: r.pdf }\n"
+        "attachment_name: r.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n  - { key: email, label: Email }\n"
     )
@@ -708,7 +684,7 @@ def test_list_reports_broken_campaign_inline_and_continues(tmp_path):
     broken.mkdir(parents=True)
     (broken / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: r.pdf }\n"
+        "attachment_name: r.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n  - { key: email, label: Email }\n"
     )
@@ -719,7 +695,7 @@ def test_list_reports_broken_campaign_inline_and_continues(tmp_path):
     result = run("list", cwd=tmp_path)
     assert result.returncode == 0
     assert "Traceback" not in result.stderr
-    assert "good-campaign  persona=recruiter  latex off" in result.stdout
+    assert "good-campaign  persona=recruiter" in result.stdout
     assert "broken-campaign: ERROR" in result.stdout
 
 
@@ -752,64 +728,7 @@ def test_domains_fails_loud_without_consumer_domains_file(tmp_path):
     assert not (tmp_path / "slap.db").exists()  # fails before ever touching the DB
 
 
-def test_init_end_to_end_via_cli(tmp_path):
-    # Real subprocess invocation of `python slap.py init`, scripted stdin for
-    # every prompt in order: sender (email, name), gmass key, schedule (start,
-    # end, cap, days), then decline the optional campaign scaffold.
-    (tmp_path / "config.yaml.example").write_text(
-        (Path(__file__).resolve().parent.parent / "config.yaml.example").read_text()
-    )
-    (tmp_path / ".env.example").write_text(
-        (Path(__file__).resolve().parent.parent / ".env.example").read_text()
-    )
-    answers = "\n".join([
-        "me@gmail.com", "Jane Doe",
-        "fake-gmass-key-value",
-        "09:00", "09:15", "50", "mon,tue,wed,thu,fri",
-        "n",
-    ]) + "\n"
-    result = run("init", cwd=tmp_path, input=answers)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Traceback" not in result.stderr
-    assert "init complete" in result.stdout
-    assert "fake-gmass-key-value" not in result.stdout  # API key never echoed in full
-
-    assert (tmp_path / "config.yaml").exists()
-    assert (tmp_path / ".env").exists()
-    assert (tmp_path / "slap.db").exists()
-
-    from slap.config import load_global_config
-    gc = load_global_config(tmp_path / "config.yaml")
-    assert gc.from_email == "me@gmail.com"
-    assert gc.schedule.daily_cap == 50
-
-
-def test_init_is_idempotent_on_second_cli_run(tmp_path):
-    (tmp_path / "config.yaml.example").write_text(
-        (Path(__file__).resolve().parent.parent / "config.yaml.example").read_text()
-    )
-    (tmp_path / ".env.example").write_text(
-        (Path(__file__).resolve().parent.parent / ".env.example").read_text()
-    )
-    first_answers = "\n".join([
-        "me@gmail.com", "Jane Doe", "fake-gmass-key-value",
-        "09:00", "09:15", "50", "mon,tue,wed,thu,fri", "n",
-    ]) + "\n"
-    result1 = run("init", cwd=tmp_path, input=first_answers)
-    assert result1.returncode == 0, result1.stdout + result1.stderr
-
-    # Second run: decline sender/key overwrite, re-answer schedule, decline campaign again.
-    second_answers = "\n".join(["n", "n", "09:00", "09:15", "50", "mon,tue,wed,thu,fri", "n"]) + "\n"
-    result2 = run("init", cwd=tmp_path, input=second_answers)
-    assert result2.returncode == 0, result2.stdout + result2.stderr
-    assert "Traceback" not in result2.stderr
-
-    from slap.config import load_global_config
-    gc = load_global_config(tmp_path / "config.yaml")
-    assert gc.from_email == "me@gmail.com"  # untouched by the declined second run
-
-
-# --- résumé reuse on the domain soft-warn (post-launch, latex-off campaigns only) ---
+# --- résumé reuse on the domain soft-warn (post-launch) ---
 
 def _setup_reuse_campaign(tmp_path):
     (tmp_path / "config.yaml").write_text(
@@ -824,7 +743,7 @@ def _setup_reuse_campaign(tmp_path):
     campaign.mkdir(parents=True)
     (campaign / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: AvinashArutla.pdf }\n"
+        "attachment_name: AvinashArutla.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n"
         "  - { key: email,       label: Email }\n"
@@ -1076,7 +995,7 @@ def _setup_signature_campaign(tmp_path, *, config_signature=SIGNATURE_TEXT, sign
     campaign.mkdir(parents=True)
     (campaign / "campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: r.pdf }\n"
+        "attachment_name: r.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n"
         "  - { key: email,   label: Email }\n"
@@ -1153,7 +1072,7 @@ def _setup_bounced_recipient(tmp_path, *, recipient="jane@acme.com", campaign="c
     stage_recipient(
         conn, campaign=campaign, recipient=recipient, persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Resume.pdf", latex_enabled=True,
+        attachment_path=attachment, attachment_name="Resume.pdf",
         company=company, workdir_root=tmp_path / "workdir",
     )
     append_event(conn, type="sent", recipient=recipient, campaign=campaign, stage=0, gmass_campaign_id="1")
@@ -1226,48 +1145,6 @@ def test_bounced_shows_dedup_warning_but_does_not_block(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "SOFT WARN" in result.stdout  # informational...
     assert "Staged jane.doe@acme.com" in result.stdout  # ...never blocking
-
-
-def test_bounced_offers_archive_picker_when_workdir_pdf_missing(tmp_path):
-    _setup_reuse_campaign(tmp_path)
-    _setup_bounced_recipient(tmp_path)
-    (tmp_path / "workdir" / "coldpost" / "jane@acme.com" / "Resume.pdf").unlink()  # simulate cleanup
-
-    archive_dir = tmp_path / "archive"
-    archive_dir.mkdir()
-    archived_pdf = tmp_path / "archived.pdf"
-    _write_valid_pdf(archived_pdf)
-    (archive_dir / "acme-swe-2026-01-01.pdf").symlink_to(archived_pdf)
-
-    env = {**os.environ, "RESUME_ARCHIVE_DIR": str(archive_dir)}
-    # email, resend confirm, archive picker choice (1 = the one match)
-    scripted_stdin = "\n".join(["jane.doe@othercorp.com", "y", "1", ""])
-    result = run("bounced", cwd=tmp_path, input=scripted_stdin, env=env)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Staged jane.doe@othercorp.com" in result.stdout
-
-    resumed_pdf = tmp_path / "workdir" / "coldpost" / "jane.doe@othercorp.com" / "Resume.pdf"
-    assert resumed_pdf.read_bytes() == archived_pdf.read_bytes()
-
-
-def test_bounced_skips_recipient_when_archive_picker_declined(tmp_path):
-    _setup_reuse_campaign(tmp_path)
-    _setup_bounced_recipient(tmp_path)
-    (tmp_path / "workdir" / "coldpost" / "jane@acme.com" / "Resume.pdf").unlink()
-
-    archive_dir = tmp_path / "archive"
-    archive_dir.mkdir()
-    archived_pdf = tmp_path / "archived.pdf"
-    _write_valid_pdf(archived_pdf)
-    (archive_dir / "acme-swe-2026-01-01.pdf").symlink_to(archived_pdf)
-
-    env = {**os.environ, "RESUME_ARCHIVE_DIR": str(archive_dir)}
-    # email, resend confirm, "0" declines the archive reuse offer
-    scripted_stdin = "\n".join(["jane.doe@othercorp.com", "y", "0", ""])
-    result = run("bounced", cwd=tmp_path, input=scripted_stdin, env=env)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "no résumé chosen, nothing staged" in result.stdout
-    assert not (tmp_path / "workdir" / "coldpost" / "jane.doe@othercorp.com").exists()
 
 
 # --- template-reload ---------------------------------------------------
@@ -1352,7 +1229,7 @@ def test_template_reload_missing_placeholder_reported_in_failures_file(tmp_path)
     campaign_dir = tmp_path / "campaigns" / "coldpost"
     campaign_dir.joinpath("campaign.yaml").write_text(
         "persona: recruiter\n"
-        "latex: { enabled: false, attachment_name: r.pdf }\n"
+        "attachment_name: r.pdf\n"
         "cadence: [2, 3, 5]\nresumes: [default]\n"
         "fields:\n"
         "  - { key: email, label: Email }\n"

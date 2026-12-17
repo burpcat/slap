@@ -4,7 +4,6 @@ reply-tag -> OOO -> re-queue fires a send-as-reply.
 """
 import dataclasses
 import json
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -16,14 +15,14 @@ import pytest
 from werkzeug.serving import make_server
 
 from slap.config import GlobalConfig, ScheduleConfig
-from slap import gmass_cache, ui_state
+from slap import ui_state
 from slap.queue import stage_recipient
 from slap.dashboard import (
     _add_working_days, _click_details, _clicked_recipients, _recipient_drop_meta, active_leads,
     actionable_replies,
-    bounce_breakdown, bounces, companies_contacted, compute_gmass_dependent_data, create_app,
-    engagement_intelligence, event_display, filter_reachouts, follow_up_aging, follow_up_reminders,
-    gate_linkedin, get_gmass_dependent_data, linkedin_replied_at, needs_triage, next_drain,
+    bounce_breakdown, bounces, companies_contacted, create_app,
+    engagement_data, engagement_intelligence, event_display, filter_reachouts, follow_up_aging, follow_up_reminders,
+    gate_linkedin, linkedin_replied_at, needs_triage, next_drain,
     _pending_retry_recipients,
     pipeline, reachouts_rows,
     read_log_tail,
@@ -34,53 +33,6 @@ from slap.dashboard import (
 from slap.reload import ReloadFailure, write_failures
 from slap.tracking import append_event, connect
 
-import redis as redis_lib
-
-
-class FakeRedis:
-    """Minimal in-memory stand-in for redis.Redis, covering exactly the
-    operations slap.gmass_cache uses (get/set with nx+ex/delete/ping) —
-    mirrors this project's existing "mock the external service at the
-    boundary" convention (see test_gmass.py's mocked requests.post/get)
-    rather than requiring a real Redis server for tests."""
-    def __init__(self):
-        self._store = {}
-
-    def ping(self):
-        return True
-
-    def get(self, key):
-        return self._store.get(key)
-
-    def set(self, key, value, *, ex=None, nx=False):
-        if nx and key in self._store:
-            return None
-        self._store[key] = value
-        return True
-
-    def delete(self, key):
-        self._store.pop(key, None)
-
-
-class FakeRedisDown:
-    """Simulates Redis being completely unreachable — every operation
-    raises, exactly like redis-py does on a real connection failure."""
-    def _raise(self, *a, **k):
-        raise redis_lib.exceptions.ConnectionError("simulated: redis unreachable")
-
-    def ping(self):
-        self._raise()
-
-    def get(self, key):
-        self._raise()
-
-    def set(self, key, value, *, ex=None, nx=False):
-        self._raise()
-
-    def delete(self, key):
-        self._raise()
-
-
 @pytest.fixture
 def db_path(tmp_path):
     return tmp_path / "test.db"
@@ -89,27 +41,6 @@ def db_path(tmp_path):
 @pytest.fixture
 def conn(db_path):
     return connect(db_path)
-
-
-class _ImmediateThread:
-    """threading.Thread stand-in that runs its target synchronously on
-    .start(), so tests can assert on a spawned background GMass refresh's
-    effects deterministically instead of racing a real daemon thread (and
-    so a patched gmass.get_reports doesn't get called for real once the
-    `with patch(...)` scope that covered the triggering request has already
-    exited)."""
-    def __init__(self, target=None, args=(), kwargs=None, daemon=None):
-        self._target = target
-        self._args = args
-        self._kwargs = kwargs or {}
-
-    def start(self):
-        self._target(*self._args, **self._kwargs)
-
-
-@pytest.fixture
-def sync_background_thread(monkeypatch):
-    monkeypatch.setattr("slap.dashboard.threading.Thread", _ImmediateThread)
 
 
 def make_global_config(*, daily_cap=500, drain_retries=3, weekly_target=None):
@@ -134,22 +65,25 @@ def seed_sent_recipient(conn, recipient="jane@acme.com", campaign="c", campaign_
 
 # --- sync_reports: IMAP reply poll -----------------------------------------
 
-def test_sync_reports_clicks_and_bounces_are_always_zero(conn):
-    with patch("slap.dashboard.ingest_replies", return_value=0):
+def test_sync_reports_clicks_always_zero_and_bounces_flow_through(conn):
+    with patch("slap.dashboard.ingest_replies", return_value=0), \
+            patch("slap.dashboard.ingest_bounces", return_value=3):
         result = sync_reports(conn, "cfg")
     assert result["new_clicks"] == 0
-    assert result["new_bounces"] == 0
+    assert result["new_bounces"] == 3
 
 
 def test_sync_reports_reply_flows_through(conn):
-    with patch("slap.dashboard.ingest_replies", return_value=2):
+    with patch("slap.dashboard.ingest_replies", return_value=2), \
+            patch("slap.dashboard.ingest_bounces", return_value=0):
         result = sync_reports(conn, "cfg")
     assert result["new_replies"] == 2
 
 
 def test_sync_reports_imap_failure_is_surfaced_not_raised(conn):
     from slap.imap import ImapError
-    with patch("slap.dashboard.ingest_replies", side_effect=ImapError("down")):
+    with patch("slap.dashboard.ingest_replies", side_effect=ImapError("down")), \
+            patch("slap.dashboard.ingest_bounces", return_value=0):
         result = sync_reports(conn, "cfg")
     assert result["errors"]
     assert result["new_replies"] == 0
@@ -160,20 +94,15 @@ def _ts(day_offset, hour=10):
     return datetime(2026, 1, 15, hour, 0, tzinfo=timezone.utc) + timedelta(days=day_offset)
 
 
-# --- Redis-backed cache for the GMass-dependent widgets (post-launch) ------
-# Only engagement_intelligence/warm_but_silent/bounces/actionable_replies
-# depend on GMass report data — confirmed by reading slap/dashboard.py, not
-# assumed from names (see compute_gmass_dependent_data's own docstring).
-# today_strip/this_week/next_drain/todays_runs/pipeline/companies_contacted
-# are untouched by any of this — already covered by their own pre-existing
-# tests above/below, which still pass unmodified.
+# --- engagement_data: live compute for the four engagement widgets --------
 
-def test_compute_gmass_dependent_data_matches_individual_widget_functions(conn):
+def test_engagement_data_matches_individual_widget_functions(conn):
     seed_sent_recipient(conn)
     append_event(conn, type="reply", recipient="jane@acme.com", campaign="c")
-    with patch("slap.dashboard.ingest_replies", return_value=0):
-        result = compute_gmass_dependent_data(conn, "fake-key", consumer_domains=set())
+    result = engagement_data(conn, consumer_domains=set())
 
+    assert result["cache_status"] == "fresh"
+    assert result["sync_result"]["synced_at"] is None
     assert result["engagement"] == engagement_intelligence(conn)
     assert result["warm_but_silent"] == warm_but_silent(conn)
     assert result["bounces"] == bounces(conn)
@@ -183,175 +112,20 @@ def test_compute_gmass_dependent_data_matches_individual_widget_functions(conn):
     ]
 
 
-def test_compute_gmass_dependent_data_runs_the_real_sync_and_writes_events(conn):
-    # "The hourly job populates Redis and writes the same events the old
-    # on-open trigger would have" — proves this isn't a rewrite of
-    # sync_reports(), just a different trigger for the exact same function.
-    seed_sent_recipient(conn)
-    def fake_ingest_replies(conn_, imap_config):
-        append_event(conn_, type="reply", recipient="jane@acme.com", campaign="c",
-                     meta={"reply_id": "r1"})
-        return 1
-    with patch("slap.dashboard.ingest_replies", side_effect=fake_ingest_replies):
-        compute_gmass_dependent_data(conn, "fake-key", consumer_domains=set())
-    events = [dict(r) for r in conn.execute("SELECT * FROM events WHERE type = 'reply'")]
-    assert len(events) == 1
-    assert json.loads(events[0]["meta"])["reply_id"] == "r1"
+def test_engagement_data_never_polls_imap(conn):
+    with patch("slap.dashboard.ingest_replies") as r, patch("slap.dashboard.ingest_bounces") as b:
+        engagement_data(conn, consumer_domains=set())
+    r.assert_not_called()
+    b.assert_not_called()
 
 
-def test_compute_gmass_dependent_data_is_json_serializable(conn):
-    seed_sent_recipient(conn)
-    append_event(conn, type="reply", recipient="jane@acme.com", campaign="c")
-    with patch("slap.dashboard.ingest_replies", return_value=0):
-        result = compute_gmass_dependent_data(conn, "fake-key", consumer_domains=set())
-    json.dumps(result)  # must not raise
-
-
-def test_engagement_reply_by_stage_survives_a_real_json_round_trip(conn):
-    # iron-audit BLOCKER regression test: engagement_intelligence()'s
-    # reply_by_stage/click_by_stage dicts used to be keyed by Python int,
-    # which JSON silently stringifies on any real round-trip — a fresh
-    # cache hit (the DOMINANT case, served ~59 minutes of every hour)
-    # rendered these panels as all-zero, every time, with no error at all.
-    # This does the SAME round-trip write_cache()/read_cache() do (not
-    # just json.dumps in isolation) and checks the actual values survive.
+def test_engagement_data_is_json_serializable_and_stage_keys_are_strings(conn):
     append_event(conn, type="queued", recipient="a@acme.com", campaign="c", stage=0,
                  meta={"persona": "recruiter"})
-    append_event(conn, type="sent", recipient="a@acme.com", campaign="c", stage=0, gmass_campaign_id="1")
+    append_event(conn, type="sent", recipient="a@acme.com", campaign="c", stage=0, message_id="<1@x>")
     append_event(conn, type="reply", recipient="a@acme.com", campaign="c", stage=0)
-    append_event(conn, type="click", recipient="a@acme.com", campaign="c", stage=0)
-
-    with patch("slap.dashboard.ingest_replies", return_value=0):
-        result = compute_gmass_dependent_data(conn, "fake-key", consumer_domains=set())
-    client = FakeRedis()
-    gmass_cache.write_cache(client, result)
-    round_tripped = gmass_cache.read_cache(client)
-
-    # The exact lookup dashboard.html now performs: an int loop variable,
-    # looked up via the |string filter.
-    for stage in (0, 1, 2, 3):
-        assert (round_tripped["engagement"]["reply_by_stage"].get(str(stage), 0)
-                == result["engagement"]["reply_by_stage"].get(str(stage), 0))
+    round_tripped = json.loads(json.dumps(engagement_data(conn, consumer_domains=set())))
     assert round_tripped["engagement"]["reply_by_stage"]["0"] == 1
-    assert round_tripped["engagement"]["click_by_stage"]["0"] == 1
-
-
-def test_flushing_cache_and_recomputing_produces_identical_results(conn):
-    # "Redis is a cache, never a new source of truth" — flushing it and
-    # letting the next refresh repopulate it must produce identical
-    # results, since SQLite's events table is the only real source.
-    seed_sent_recipient(conn)
-    append_event(conn, type="reply", recipient="jane@acme.com", campaign="c")
-    with patch("slap.dashboard.ingest_replies", return_value=0):
-        first = compute_gmass_dependent_data(conn, "fake-key", consumer_domains=set())
-        second = compute_gmass_dependent_data(conn, "fake-key", consumer_domains=set())
-    # cached_at/synced_at legitimately differ (each call stamps its own
-    # "now") — every other field must be byte-identical.
-    first.pop("cached_at"), second.pop("cached_at")
-    first["sync_result"].pop("synced_at"), second["sync_result"].pop("synced_at")
-    assert first == second
-
-
-# --- get_gmass_dependent_data: cache orchestration --------------------------
-
-def _fresh_cache_entry(**overrides):
-    entry = {
-        "cached_at": datetime.now(timezone.utc).isoformat(),
-        "sync_result": {"synced_at": "2026-01-01T00:00:00+00:00", "new_replies": 0,
-                        "new_clicks": 0, "new_bounces": 0, "errors": []},
-        "engagement": {"reply_rate_by_persona": {}, "reply_rate_by_campaign": {},
-                       "reply_by_stage": {}, "click_by_stage": {},
-                       "time_to_first_reply": {"same_day": 0, "1_2_days": 0, "3_7_days": 0, "8_plus_days": 0},
-                       "has_data": False},
-        "warm_but_silent": [], "bounces": [], "replies": [],
-    }
-    entry.update(overrides)
-    return entry
-
-
-def test_get_gmass_dependent_data_fresh_cache_makes_zero_gmass_calls(conn, db_path):
-    client = FakeRedis()
-    gmass_cache.write_cache(client, _fresh_cache_entry(engagement={"has_data": True, "reply_rate_by_persona": {},
-                                                                    "reply_rate_by_campaign": {},
-                                                                    "reply_by_stage": {}, "click_by_stage": {},
-                                                                    "time_to_first_reply": {}}))
-    with patch("slap.dashboard.ingest_replies") as mock_ingest:
-        result = get_gmass_dependent_data("fake-key", set(), client, db_path)
-    mock_ingest.assert_not_called()
-    assert result["cache_status"] == "fresh"
-    assert result["engagement"]["has_data"] is True
-
-
-def test_get_gmass_dependent_data_stale_cache_spawns_background_refresh(conn, db_path, sync_background_thread):
-    seed_sent_recipient(conn)
-    client = FakeRedis()
-    stale = _fresh_cache_entry()
-    stale["cached_at"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
-    gmass_cache.write_cache(client, stale)
-
-    with patch("slap.dashboard.ingest_replies", return_value=0) as mock_ingest:
-        result = get_gmass_dependent_data("fake-key", set(), client, db_path)
-    mock_ingest.assert_called()  # the SAME refresh path the hourly job uses, run on a (synchronous, in this test) thread
-    assert result["cache_status"] == "stale_refreshing"
-    assert result["bounces"] == []  # returned the STALE snapshot immediately — never waits on the refresh
-    assert gmass_cache.is_fresh(gmass_cache.read_cache(client))  # but the background refresh already wrote fresh data
-
-
-def test_get_gmass_dependent_data_missing_cache_spawns_background_refresh(conn, db_path, sync_background_thread):
-    seed_sent_recipient(conn)
-    client = FakeRedis()
-    with patch("slap.dashboard.ingest_replies", return_value=0) as mock_ingest:
-        result = get_gmass_dependent_data("fake-key", set(), client, db_path)
-    mock_ingest.assert_called()
-    assert result["cache_status"] == "stale_refreshing"
-    assert gmass_cache.is_fresh(gmass_cache.read_cache(client))
-
-
-def test_get_gmass_dependent_data_redis_unavailable_never_auto_refreshes(conn, db_path):
-    # Priority-0 fix: Redis unreachable means acquire_lock() is impossible
-    # too, so there's no safe way to coordinate an auto-triggered refresh —
-    # a version that called the live poll directly here let concurrent
-    # requests during a Redis outage fire multiple unlocked, simultaneous
-    # GMass sweeps. Must render the honest empty state and do nothing else.
-    seed_sent_recipient(conn)
-    with patch("slap.dashboard.ingest_replies") as mock_ingest:
-        result = get_gmass_dependent_data("fake-key", set(), FakeRedisDown(), db_path)
-    mock_ingest.assert_not_called()
-    assert result["cache_status"] == "redis_unavailable"
-    assert result["engagement"]["has_data"] is False
-    assert result["bounces"] == []
-
-
-def test_get_gmass_dependent_data_lock_held_uses_stale_cached_data_without_a_second_refresh(
-    conn, db_path, sync_background_thread,
-):
-    client = FakeRedis()
-    stale = _fresh_cache_entry(bounces=[{"recipient": "stale@x.com"}])
-    stale["cached_at"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
-    gmass_cache.write_cache(client, stale)
-    gmass_cache.acquire_lock(client)  # simulates the hourly job already mid-refresh
-
-    with patch("slap.dashboard.ingest_replies") as mock_ingest:
-        result = get_gmass_dependent_data("fake-key", set(), client, db_path)
-    mock_ingest.assert_not_called()  # never a second, concurrent refresh
-    assert result["cache_status"] == "stale_refreshing"
-    assert result["bounces"] == [{"recipient": "stale@x.com"}]  # served the last known data
-
-
-def test_get_gmass_dependent_data_lock_held_with_no_cache_yet_renders_honest_empty_state(
-    conn, db_path, sync_background_thread,
-):
-    client = FakeRedis()
-    gmass_cache.acquire_lock(client)  # e.g. the very first sync ever, racing a dashboard open
-
-    with patch("slap.dashboard.ingest_replies") as mock_ingest:
-        result = get_gmass_dependent_data("fake-key", set(), client, db_path)
-    mock_ingest.assert_not_called()
-    assert result["cache_status"] == "stale_refreshing"
-    assert result["engagement"]["has_data"] is False
-    assert result["warm_but_silent"] == []
-    assert result["bounces"] == []
-    assert result["replies"] == []
 
 
 # --- today_strip / this_week -------------------------------------------
@@ -485,7 +259,7 @@ def test_reply_and_click_by_stage(conn):
     append_event(conn, type="click", recipient="a@x.com", campaign="c", stage=0)
     result = engagement_intelligence(conn)
     # String keys, not int — iron-audit BLOCKER fix: this dict is cached via
-    # JSON (Redis), and JSON object keys are always strings. Keying it by
+    # JSON, and JSON object keys are always strings. Keying it by
     # int here (and looking it up by int in the template) meant a fresh
     # cache hit silently rendered these panels as all-zero, every time.
     assert result["reply_by_stage"] == {"0": 1, "1": 1}
@@ -1118,17 +892,9 @@ def test_next_drain_reports_window_and_queue_depth(conn):
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # today_strip() calls discover_campaigns() against cwd
-    # get_gmass_dependent_data's background GMass refresh runs synchronously
-    # in tests (see _ImmediateThread) — every other assertion in this file
-    # expects a request's effect on GMass-dependent data to be visible
-    # immediately afterward, not racing a real daemon thread. The one test
-    # that needs a REAL thread (concurrent-request-threads regression,
-    # below) builds its own app directly rather than using this fixture.
-    monkeypatch.setattr("slap.dashboard.threading.Thread", _ImmediateThread)
     db_path = tmp_path / "test.db"
     connect(db_path).close()
-    return create_app(db_path, make_global_config(), consumer_domains=set(), imap_config="fake-imap",
-                       redis_client=FakeRedis())
+    return create_app(db_path, make_global_config(), consumer_domains=set(), imap_config="fake-imap")
 
 
 # --- multi-page redesign: base.html/nav + each new page's happy path -------
@@ -1144,7 +910,7 @@ def test_visible_warm_but_silent_auto_resurfaces_on_newer_click(tmp_path):
     # _warm_but_silent_hidden_recipients() reads click timing LIVE from
     # `conn` (the click event's own `timestamp` column), not from the `rows`
     # argument's own `clicks` field -- deliberately: `rows` may be up to an
-    # hour stale (served from the Redis cache), but a fresh click that
+    # stale, but a fresh click that
     # landed AFTER the hide action must resurface the row immediately, not
     # wait for the next cache refresh.
     conn = connect(tmp_path / "test.db")
@@ -2004,7 +1770,7 @@ def test_reachouts_rows_surfaces_corrected_from(conn, tmp_path):
     stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"], attachment_path=attachment,
-        attachment_name="Resume.pdf", latex_enabled=True, company="Acme", workdir_root=workdir_root,
+        attachment_name="Resume.pdf", company="Acme", workdir_root=workdir_root,
     )
     append_event(conn, type="sent", recipient="jane@acme.com", campaign="c", stage=0, gmass_campaign_id="1")
     append_event(conn, type="bounce", recipient="jane@acme.com", campaign="c",
@@ -2030,7 +1796,7 @@ def test_reachouts_rows_surfaces_already_corrected_to(conn, tmp_path):
     stage_recipient(
         conn, campaign="c", recipient="jane@acme.com", persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"], attachment_path=attachment,
-        attachment_name="Resume.pdf", latex_enabled=True, company="Acme", workdir_root=workdir_root,
+        attachment_name="Resume.pdf", company="Acme", workdir_root=workdir_root,
     )
     append_event(conn, type="sent", recipient="jane@acme.com", campaign="c", stage=0, gmass_campaign_id="1")
     append_event(conn, type="bounce", recipient="jane@acme.com", campaign="c",
@@ -2291,7 +2057,7 @@ def _stage_and_bounce(conn, tmp_path, *, recipient, campaign="c", company=""):
     stage_recipient(
         conn, campaign=campaign, recipient=recipient, persona="recruiter", cadence=[2, 3, 5],
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
-        attachment_path=attachment, attachment_name="Resume.pdf", latex_enabled=True, company=company,
+        attachment_path=attachment, attachment_name="Resume.pdf", company=company,
     )
     append_event(conn, type="sent", recipient=recipient, campaign=campaign, stage=0, gmass_campaign_id="1")
     append_event(conn, type="bounce", recipient=recipient, campaign=campaign,

@@ -76,14 +76,20 @@ def fill_template(text: str, values: dict, fields: list) -> str:
     """Fill {{key}} placeholders locally (not GMass merge).
 
     A line referencing an optional field whose value is empty is dropped
-    entirely, cleanly — no whitespace hacks. All other placeholders are
-    substituted from `values`.
+    entirely. When that line is a paragraph on its own (blank line before
+    and after, or the end), the blank line before it goes too, so the email
+    never shows a double gap. All other placeholders are substituted from
+    `values`.
     """
     optional_keys = {f.key for f in fields if f.optional}
+    lines = text.splitlines()
     out_lines = []
-    for line in text.splitlines():
+    for i, line in enumerate(lines):
         keys_in_line = PLACEHOLDER_RE.findall(line)
         if any(k in optional_keys and values.get(k, "") == "" for k in keys_in_line):
+            standalone = out_lines and out_lines[-1] == "" and (i + 1 == len(lines) or lines[i + 1] == "")
+            if standalone:
+                out_lines.pop()
             continue
         out_lines.append(PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], line))
     return "\n".join(out_lines)

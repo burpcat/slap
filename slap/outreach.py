@@ -16,8 +16,7 @@ from pathlib import Path
 
 from slap import archive, doctor, domains, leads
 from slap.config import ConfigError, discover_campaigns, load_campaign
-from slap.latex import WORKDIR_ROOT, recipient_workdir
-from slap.queue import due_recipients, stage_recipient
+from slap.queue import WORKDIR_ROOT, due_recipients, recipient_workdir, stage_recipient
 from slap.templates import fill_template, merge_config_values
 
 LOCK_FILE = ".stage.lock"  # inside WORKDIR_ROOT
@@ -44,7 +43,7 @@ def dedup_warnings(conn, global_config, recipient: str) -> list:
 
 
 def campaign_options(global_config) -> list:
-    """The campaigns a lead can use (static-résumé ones) and their résumés.
+    """The campaigns a lead can use and their résumés.
     A campaign that doesn't load is listed with its error, not hidden."""
     options = []
     for name in discover_campaigns():
@@ -53,8 +52,7 @@ def campaign_options(global_config) -> list:
         except ConfigError as e:
             options.append({"name": name, "error": str(e)})
             continue
-        if not camp.latex_enabled:
-            options.append({"name": name, "persona": camp.persona, "resumes": list(camp.resume_paths)})
+        options.append({"name": name, "persona": camp.persona, "resumes": list(camp.resume_paths)})
     return options
 
 
@@ -80,9 +78,6 @@ def campaign_for(lead, global_config):
         camp = load_campaign(lead["campaign"], global_config)
     except ConfigError as e:
         raise OutreachError(str(e)) from e
-    if camp.latex_enabled:
-        raise OutreachError(f"campaign '{camp.name}' compiles LaTeX per recipient; this flow "
-                            f"needs a static-résumé campaign")
     return camp
 
 
@@ -132,15 +127,42 @@ def public(rendered: dict) -> dict:
     return {k: v for k, v in rendered.items() if not k.startswith("_")}
 
 
+def suggest_resume(text: str, families: dict, tags: list) -> dict | None:
+    """Zero-token résumé suggestion: count how many of each résumé's keywords
+    and target roles (star.json `resumes`) appear in the posting. A hint for the
+    owner, who still chooses. None when no offered résumé has keyword data."""
+    # ponytail: substring keyword count; a mixed-family JD can score close, so `close` flags it
+    t = text.lower()
+    scores = []
+    for tag in tags:
+        fam = families.get(tag)
+        if not fam:
+            continue
+        terms = list(dict.fromkeys(fam.get("keywords", []) + fam.get("target_roles", [])))
+        hits = [k for k in terms if k.lower() in t]
+        scores.append({"resume": tag, "score": len(hits), "matched": hits})
+    if not scores:
+        return None
+    scores.sort(key=lambda s: -s["score"])  # stable: ties keep the campaign's résumé order
+    best = scores[0]
+    return {
+        "suggested": best["resume"] if best["score"] else None,
+        "close": len(scores) > 1 and scores[1]["score"] >= best["score"] - 1,
+        "scores": scores,
+        "avoid_for": families[best["resume"]].get("avoid_for", []),
+    }
+
+
 def apply(conn, global_config, lead_id: str, resume: str, *, to: str, acknowledge_warnings: bool = False,
-          workdir_root: Path = WORKDIR_ROOT) -> dict:
+          followups: int | None = None, workdir_root: Path = WORKDIR_ROOT) -> dict:
     """The owner applied with résumé `resume` (a send_tag): pin that PDF's
     bytes on the lead, then stage the reach-out to `to` if the drop and
     contact are ready. `to` must be the lead's contact, so the caller's
     confirm names the recipient. Returns {"status": ...}: staged |
     already_staged | incomplete (+missing) | busy (+reason) | needs_confirm
     (+warnings). Never stages twice, and snapshots the applied résumé's bytes
-    so a later edit in docs/ can't change what the company receives."""
+    so a later edit in docs/ can't change what the company receives.
+    `followups` keeps only the first N of the campaign's follow-ups (None = all)."""
     lead = leads.get(conn, lead_id)
     if lead is None:
         raise OutreachError(f"unknown lead {lead_id!r}")
@@ -150,6 +172,9 @@ def apply(conn, global_config, lead_id: str, resume: str, *, to: str, acknowledg
     if camp and resume not in camp.resume_paths:
         raise OutreachError(f"campaign '{camp.name}' doesn't offer résumé '{resume}' "
                             f"(offers: {list(camp.resume_paths)})")
+    if camp and followups is not None and not 0 <= followups <= len(camp.cadence):
+        raise OutreachError(f"followups must be 0 to {len(camp.cadence)} for campaign '{camp.name}' "
+                            f"(its schedule is {camp.cadence} days)")
     path = Path(global_config.docs_dir) / global_config.send_tags[resume]
     if not path.is_file():
         raise OutreachError(f"{path} not found")
@@ -158,10 +183,10 @@ def apply(conn, global_config, lead_id: str, resume: str, *, to: str, acknowledg
         fcntl.flock(lock, fcntl.LOCK_EX)  # one MCP server process per Claude Code session
         leads.mark_applied(conn, lead_id, resume=resume, resume_sha256=_sha256(path))
         return _stage(conn, global_config, leads.get(conn, lead_id), to=to,
-                      acknowledge_warnings=acknowledge_warnings, workdir_root=workdir_root)
+                      acknowledge_warnings=acknowledge_warnings, followups=followups, workdir_root=workdir_root)
 
 
-def _stage(conn, global_config, lead, *, to, acknowledge_warnings, workdir_root) -> dict:
+def _stage(conn, global_config, lead, *, to, acknowledge_warnings, followups, workdir_root) -> dict:
     """apply()'s second half, under its lock."""
     if lead["staged_to"]:
         return {"status": "already_staged", "to": lead["staged_to"][0]}
@@ -192,10 +217,11 @@ def _stage(conn, global_config, lead, *, to, acknowledge_warnings, workdir_root)
         snapshot.unlink()
         raise OutreachError(f"résumé file {camp.resume_paths[r['resume']]} changed since you applied; the email "
                             f"would attach a different PDF than the company got")
+    n = len(camp.cadence) if followups is None else followups  # a prefix: stages keep their order
     stage_recipient(
-        conn, campaign=camp.name, recipient=r["to"], persona=camp.persona, cadence=camp.cadence,
-        subject=r["subject"], body=r["body"], stage_bodies=[f["body"] for f in r["followups"]],
-        attachment_path=snapshot, attachment_name=camp.attachment_name, latex_enabled=False,
+        conn, campaign=camp.name, recipient=r["to"], persona=camp.persona, cadence=camp.cadence[:n],
+        subject=r["subject"], body=r["body"], stage_bodies=[f["body"] for f in r["followups"]][:n],
+        attachment_path=snapshot, attachment_name=camp.attachment_name,
         company=lead["company"], role=values.get("role_catted", lead["role"]),
         name=values.get(camp.name_field, "") if camp.name_field else "",
         archive_dir=archive.archive_dir_from_env(), field_values=values, workdir_root=workdir_root,

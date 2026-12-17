@@ -43,9 +43,7 @@ send_tags:
 VALID_CAMPAIGN_YAML = """
 persona: recruiter
 cadence: [2, 3, 5]
-latex:
-  enabled: true
-  attachment_name: "Firstname_Lastname_Resume.pdf"
+attachment_name: "Firstname_Lastname_Resume.pdf"
 fields:
   - { key: email,        label: Email }
   - { key: role_catted,  label: Role }
@@ -141,36 +139,11 @@ def test_load_global_config_without_gmass_block_still_loads(tmp_path):
     assert cfg.from_email == "everythingforgenius@gmail.com"
 
 
-# --- redis (post-launch feature: dashboard GMass-data cache) ---------------
-# Genuinely optional, unlike every other key above: no _require(), and
-# VALID_CONFIG_YAML itself has no `redis:` block at all — every other test
-# in this file already proves loading still succeeds without one.
-
-def test_load_global_config_redis_url_defaults_when_block_absent(tmp_path):
-    path = write_global_config(tmp_path)  # VALID_CONFIG_YAML has no redis: block
-    cfg = load_global_config(path)
-    assert cfg.redis_url == "redis://localhost:6379/0"
-
-
-def test_load_global_config_redis_url_custom_value(tmp_path):
+# A leftover `redis:` block from an older config.yaml is silently ignored.
+def test_load_global_config_ignores_legacy_redis_block(tmp_path):
     text = VALID_CONFIG_YAML + "\nredis:\n  url: redis://example.internal:6380/2\n"
-    path = write_global_config(tmp_path, text)
-    cfg = load_global_config(path)
-    assert cfg.redis_url == "redis://example.internal:6380/2"
-
-
-def test_load_global_config_redis_block_not_a_mapping_fails_loud(tmp_path):
-    text = VALID_CONFIG_YAML + "\nredis: \"oops\"\n"
-    path = write_global_config(tmp_path, text)
-    with pytest.raises(ConfigError, match="redis"):
-        load_global_config(path)
-
-
-def test_load_global_config_redis_url_non_string_fails_loud(tmp_path):
-    text = VALID_CONFIG_YAML + "\nredis:\n  url: 6380\n"
-    path = write_global_config(tmp_path, text)
-    with pytest.raises(ConfigError, match="redis.url must be a string"):
-        load_global_config(path)
+    cfg = load_global_config(write_global_config(tmp_path, text))
+    assert not hasattr(cfg, "redis_url")
 
 
 def test_load_global_config_invalid_yaml_fails_loud(tmp_path):
@@ -338,7 +311,6 @@ def test_load_campaign_valid(tmp_path):
     campaign = load_campaign("coldpost", global_config, campaigns_dir)
     assert campaign.persona == "recruiter"
     assert campaign.cadence == [2, 3, 5]
-    assert campaign.latex_enabled is True
     assert campaign.attachment_name == "Firstname_Lastname_Resume.pdf"
     assert [f.key for f in campaign.fields] == ["email", "role_catted", "company", "req_id", "byebye"]
     req_id_field = next(f for f in campaign.fields if f.key == "req_id")
@@ -470,9 +442,25 @@ def test_load_campaign_rejects_reserved_campaign_field(tmp_path, extra_field):
         load_campaign("coldpost", global_config, campaigns_dir)
 
 
-STATIC_CAMPAIGN_YAML = VALID_CAMPAIGN_YAML.replace(
-    "latex:\n  enabled: true", "latex:\n  enabled: false"
-)
+STATIC_CAMPAIGN_YAML = VALID_CAMPAIGN_YAML
+
+
+def test_load_campaign_legacy_latex_key_fails_loud_with_migration_message(tmp_path):
+    global_config = load_global_config(write_global_config(tmp_path))
+    legacy = VALID_CAMPAIGN_YAML.replace(
+        'attachment_name: "Firstname_Lastname_Resume.pdf"',
+        'latex:\n  enabled: false\n  attachment_name: "r.pdf"')
+    campaigns_dir, _ = write_campaign(tmp_path, campaign_yaml=legacy)
+    with pytest.raises(ConfigError, match="'latex' is no longer supported: remove it and put attachment_name"):
+        load_campaign("coldpost", global_config, campaigns_dir)
+
+
+def test_load_campaign_missing_attachment_name_fails_loud(tmp_path):
+    global_config = load_global_config(write_global_config(tmp_path))
+    no_name = VALID_CAMPAIGN_YAML.replace('attachment_name: "Firstname_Lastname_Resume.pdf"\n', "")
+    campaigns_dir, _ = write_campaign(tmp_path, campaign_yaml=no_name)
+    with pytest.raises(ConfigError, match="attachment_name"):
+        load_campaign("coldpost", global_config, campaigns_dir)
 
 
 def test_load_campaign_omitted_resumes_offers_every_send_tag(tmp_path):

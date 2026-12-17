@@ -36,19 +36,23 @@ def make_attachment(tmp_path, name="resume.pdf"):
 
 
 def stage(conn, tmp_path, *, campaign="c1", recipient="a@x.com", persona="recruiter",
-          cadence=(2, 3, 5), attachment_name="Resume.pdf", workdir_root=None, latex_enabled=True):
-    # latex_enabled=True by default: cleanup targets the per-recipient
-    # compiled PDF genuinely sitting in workdir — that's the case these
-    # tests exercise. A static (latex_enabled=False) recipient never has a
-    # PDF copied into its workdir at all (see slap/queue.py), so it's never
-    # a cleanup candidate in the first place — see the dedicated test below.
+          cadence=(2, 3, 5), attachment_name="Resume.pdf", workdir_root=None, in_workdir=True):
+    # in_workdir=True by default: cleanup targets a PDF genuinely sitting in
+    # the recipient's workdir (e.g. a résumé snapshot) — the case these tests
+    # exercise. A shared résumé elsewhere (in_workdir=False) is never in the
+    # workdir, so it's never a cleanup candidate — see the dedicated test below.
     workdir_root = workdir_root or (tmp_path / "workdir")
-    attachment = make_attachment(tmp_path, name=f"src_{recipient}.pdf")
+    if in_workdir:
+        d = workdir_root / campaign / recipient
+        d.mkdir(parents=True, exist_ok=True)
+        attachment = make_attachment(d, name=attachment_name)
+    else:
+        attachment = make_attachment(tmp_path, name=f"src_{recipient}.pdf")
     return stage_recipient(
         conn, campaign=campaign, recipient=recipient, persona=persona, cadence=list(cadence),
         subject="Hi", body="Body", stage_bodies=["s1", "s2", "s3"],
         attachment_path=attachment, attachment_name=attachment_name,
-        latex_enabled=latex_enabled, workdir_root=workdir_root,
+        workdir_root=workdir_root,
     )
 
 
@@ -288,13 +292,13 @@ def test_find_cleanup_candidates_skips_recipients_with_no_pdf_on_disk(tmp_path):
 
 
 def test_find_cleanup_candidates_never_flags_static_campaign_recipients(tmp_path):
-    # Static (latex_enabled=False) recipients never get a PDF copied into
-    # their workdir at all (see slap/queue.py) - there's nothing heavy to
+    # A shared résumé outside the workdir is never copied into it
+    # (see slap/queue.py) - there's nothing heavy to
     # reclaim per recipient in the first place, so they must never appear
     # as cleanup candidates, no matter how bounced/idle they are.
     conn = connect(tmp_path / "t.db")
     workdir_root = tmp_path / "workdir"
-    stage(conn, tmp_path, recipient="static@x.com", workdir_root=workdir_root, latex_enabled=False)
+    stage(conn, tmp_path, recipient="static@x.com", workdir_root=workdir_root, in_workdir=False)
     append_event(conn, type="bounce", recipient="static@x.com", campaign="c1", timestamp=days_ago(20))
     conn.execute("UPDATE events SET timestamp = ? WHERE recipient = 'static@x.com' AND type = 'queued'",
                  (days_ago(25).isoformat(),))
@@ -419,7 +423,7 @@ def test_delete_eligible_removes_pdf_and_hash_but_keeps_tex(tmp_path):
 
 
 def test_delete_eligible_tolerates_missing_hash_sidecar(tmp_path):
-    # latex-off campaigns never write a .pdf.hash — deleting must not fail
+    # new sends never write a .pdf.hash — deleting must not fail
     # loud over an expected absence.
     conn = connect(tmp_path / "t.db")
     workdir_root = tmp_path / "workdir"

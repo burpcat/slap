@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from slap.config import CAMPAIGNS_DIR, ConfigError, GlobalConfig, load_campaign
-from slap.latex import WORKDIR_ROOT, recipient_workdir
+from slap.queue import WORKDIR_ROOT, recipient_workdir
 from slap.queue import MANIFEST_NAME, due_recipients, load_manifest
 from slap.templates import extract_placeholder_keys, fill_template, merge_config_values
 from slap.tracking import latest_open_draft_id

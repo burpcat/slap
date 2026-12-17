@@ -61,7 +61,7 @@ def test_parse_drop_matches_field_key_when_drop_uses_key_not_label():
         "req_id :  Req ID: 6900\n"
         "recruiter_name : Test Recruiter\n"
         "experience_1 : built an eval...\n"
-        "experience_2 : cut onboarding...\n"
+        "experience_2 : cut ramp-up...\n"
         "byebye : Thanks a ton\n"
     )
     values = parse_drop(drop, recruiter_fields)
@@ -71,7 +71,7 @@ def test_parse_drop_matches_field_key_when_drop_uses_key_not_label():
     assert values["req_id"] == " Req ID: 6900"
     assert values["recruiter_name"] == "Test Recruiter"
     assert values["experience_1"] == "built an eval..."
-    assert values["experience_2"] == "cut onboarding..."
+    assert values["experience_2"] == "cut ramp-up..."
     assert values["byebye"] == "Thanks a ton"
 
 
@@ -149,6 +149,14 @@ def test_fill_template_drops_line_with_empty_optional_field():
     text = "Line one\nReq ID: {{req_id}}\nLine three"
     values = {"email": "", "company": "", "req_id": "", "meeting_time": ""}
     assert fill_template(text, values, FIELDS) == "Line one\nLine three"
+
+
+def test_fill_template_dropped_paragraph_leaves_a_single_gap():
+    values = {"email": "", "company": "", "req_id": "", "meeting_time": ""}
+    assert fill_template("A\n\nReq: {{req_id}}\n\nB", values, FIELDS) == "A\n\nB"
+    assert fill_template("A\n\nReq: {{req_id}}", values, FIELDS) == "A"
+    # a dropped first line of a multi-line paragraph keeps the gap before it
+    assert fill_template("A\n\nReq: {{req_id}}\nB", values, FIELDS) == "A\n\nB"
 
 
 def test_fill_template_keeps_line_when_optional_field_has_value():

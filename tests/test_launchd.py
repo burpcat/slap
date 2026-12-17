@@ -100,7 +100,7 @@ def test_render_plist_fails_loud_on_empty_active_days(tmp_path):
         render_plist(gc, tmp_path, "/usr/bin/python3")
 
 
-# --- render_sync_plist (post-launch feature: Redis-backed dashboard cache) --
+# --- render_sync_plist (hourly IMAP reply poll) --
 # A plain fixed hourly interval, deliberately NOT the runner's calendar/
 # weekday-restricted shape — a separate function/plist, not a shared one
 # (see that function's own docstring for why).

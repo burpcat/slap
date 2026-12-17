@@ -1,17 +1,16 @@
 """Doctor preflight tests (Build Order step 12), per SLAP_BUILD_PROMPT.md §11:
 GMAIL_APP_PASSWORD present; config sender fields set; SQLite reachable;
 consumer_domains.txt present (seeded if missing); attachment resolvable
-(xelatex+code on PATH when latex is on, attachment_file exists when off).
+(each offered résumé PDF exists).
 """
 from unittest.mock import patch
 
 import pytest
 
-from slap import gmass_cache
 from slap.config import CampaignConfig, CampaignField, GlobalConfig, ScheduleConfig
 from slap.doctor import (
     DEFAULT_CONSUMER_DOMAINS, check_api_key, check_attachment, check_consumer_domains,
-    check_db, check_redis, check_resume_archive, check_sender_fields, print_report,
+    check_db, check_resume_archive, check_sender_fields, print_report,
     run_campaign_checks, run_global_checks,
 )
 from slap.tracking import connect
@@ -31,18 +30,17 @@ def make_global_config(tmp_path, *, from_email="owner@gmail.com", from_name="Own
     )
 
 
-def make_campaign_config(tmp_path, *, latex_enabled=False, resume_paths=None):
+def make_campaign_config(tmp_path, *, resume_paths=None):
     campaign_path = tmp_path / "campaigns" / "coldpost"
     campaign_path.mkdir(parents=True, exist_ok=True)
     if resume_paths is None:
         docs = tmp_path / "docs"
         docs.mkdir(parents=True, exist_ok=True)
-        # Static campaigns now reference central docs/ résumés by tag; latex
-        # campaigns carry no static résumé at all.
-        resume_paths = {} if latex_enabled else {"default": docs / "resume.pdf"}
+        # Campaigns reference central docs/ résumés by tag.
+        resume_paths = {"default": docs / "resume.pdf"}
     return CampaignConfig(
         name="coldpost", path=campaign_path, persona="recruiter", cadence=[2, 3, 5],
-        latex_enabled=latex_enabled, attachment_name="r.pdf",
+        attachment_name="r.pdf",
         resume_paths=resume_paths,
         fields=[CampaignField(key="email", label="Email")],
         subject_template="Hi", body_template="Body", stage_bodies=["s1", "s2", "s3"],
@@ -148,46 +146,24 @@ def test_run_global_checks_returns_all_four_and_reuses_given_conn(tmp_path, monk
 
 # --- check_attachment / run_campaign_checks --------------------------------
 
-def test_check_attachment_latex_off_passes_when_file_exists(tmp_path):
-    campaign = make_campaign_config(tmp_path, latex_enabled=False)
+def test_check_attachment_passes_when_file_exists(tmp_path):
+    campaign = make_campaign_config(tmp_path)
     campaign.resume_paths["default"].write_bytes(b"%PDF-fake")
     results = check_attachment(campaign)
     assert len(results) == 1
     assert results[0].ok
 
 
-def test_check_attachment_latex_off_fails_when_file_missing(tmp_path):
-    campaign = make_campaign_config(tmp_path, latex_enabled=False)
+def test_check_attachment_fails_when_file_missing(tmp_path):
+    campaign = make_campaign_config(tmp_path)
     results = check_attachment(campaign)
     assert len(results) == 1
     assert not results[0].ok
     assert "not found" in results[0].detail
 
 
-def test_check_attachment_latex_on_checks_xelatex_and_code(tmp_path):
-    campaign = make_campaign_config(tmp_path, latex_enabled=True)
-    with patch("slap.doctor.shutil.which", return_value="/usr/bin/fake"):
-        results = check_attachment(campaign)
-    assert {r.name for r in results} == {"xelatex", "code"}
-    assert all(r.ok for r in results)
-
-
-def test_check_attachment_latex_on_fails_when_binary_missing(tmp_path):
-    campaign = make_campaign_config(tmp_path, latex_enabled=True)
-
-    def which(binary):
-        return None if binary == "xelatex" else "/usr/bin/fake"
-
-    with patch("slap.doctor.shutil.which", side_effect=which):
-        results = check_attachment(campaign)
-    by_name = {r.name: r for r in results}
-    assert not by_name["xelatex"].ok
-    assert "not found on PATH" in by_name["xelatex"].detail
-    assert by_name["code"].ok
-
-
 def test_run_campaign_checks_matches_check_attachment(tmp_path):
-    campaign = make_campaign_config(tmp_path, latex_enabled=False)
+    campaign = make_campaign_config(tmp_path)
     campaign.resume_paths["default"].write_bytes(b"%PDF-fake")
     assert run_campaign_checks(campaign) == check_attachment(campaign)
 
@@ -239,7 +215,7 @@ def test_check_resume_archive_fails_when_a_symlink_is_broken(tmp_path, monkeypat
 
 def test_print_report_not_gated_by_broken_archive_symlink(tmp_path, monkeypatch):
     # A broken archive symlink renders as a non-gating WARN — print_report()
-    # must still return True (doctor exits 0). Mirrors the Redis guard below:
+    # must still return True (doctor exits 0). Non-gating by design:
     # a broken archive is cosmetic staleness fixable via `doctor
     # --prune-archive`, never a reason to fail doctor's exit code.
     monkeypatch.chdir(tmp_path)  # discover_campaigns() reads cwd-relative campaigns/ (none here)
@@ -255,43 +231,6 @@ def test_print_report_not_gated_by_broken_archive_symlink(tmp_path, monkeypatch)
 
     gc = make_global_config(tmp_path, consumer_domains_file=str(tmp_path / "consumer_domains.txt"))
     assert print_report(gc) is True  # broken archive symlink must not drag the overall result down
-
-
-# --- Redis (post-launch feature: dashboard GMass-data cache) ----------------
-# "Check, don't install" (CLAUDE.md): this only verifies Redis is reachable
-# via PING, never installs/starts it. Unlike every other check here, an
-# unreachable Redis is deliberately NOT gated into print_report()'s overall
-# pass/fail (see that function's own docstring) — there's no config knob
-# that turns the cache "off" the way an unset RESUME_ARCHIVE_DIR means
-# archiving is off, so an owner who's simply never set up Redis shouldn't
-# see a permanent, unfixable FAIL on every doctor/init run for an entirely
-# optional, gracefully-degrading feature.
-
-def test_check_redis_passes_when_reachable(tmp_path, monkeypatch):
-    monkeypatch.setattr(gmass_cache, "ping", lambda client: None)
-    result = check_redis(make_global_config(tmp_path))
-    assert result.ok
-
-
-def test_check_redis_fails_when_unreachable(tmp_path, monkeypatch):
-    def raise_unavailable(client):
-        raise gmass_cache.RedisUnavailable("connection refused")
-    monkeypatch.setattr(gmass_cache, "ping", raise_unavailable)
-    result = check_redis(make_global_config(tmp_path))
-    assert not result.ok
-    assert "unreachable" in result.detail
-
-
-def test_print_report_not_gated_by_unreachable_redis(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)  # discover_campaigns() reads cwd-relative campaigns/ (none here)
-    monkeypatch.setenv("GMAIL_APP_PASSWORD", "real-key")
-
-    def raise_unavailable(client):
-        raise gmass_cache.RedisUnavailable("connection refused")
-    monkeypatch.setattr(gmass_cache, "ping", raise_unavailable)
-
-    gc = make_global_config(tmp_path, consumer_domains_file=str(tmp_path / "consumer_domains.txt"))
-    assert print_report(gc) is True  # Redis unreachable must not drag the overall result down
 
 
 def test_run_global_checks_never_includes_resume_archive(tmp_path, monkeypatch):

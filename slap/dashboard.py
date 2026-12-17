@@ -36,13 +36,12 @@ from __future__ import annotations
 import dataclasses
 import json
 import sqlite3
-import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from flask import Flask, abort, g, send_file
 
-from slap import archive, display, domains, gmass_cache, leads, reload, stages, tracking, ui_state
+from slap import archive, display, domains, leads, reload, stages, tracking, ui_state
 from slap.config import discover_campaigns
 from slap.domains import check_recipient
 from slap.imap import ImapError
@@ -52,7 +51,7 @@ from slap.queue import (
 )
 from slap.queue import queue_remind as _queue_remind
 from slap.runner import (
-    cap_headroom, ingest_replies, next_fire_moment, staleness_warning as _runner_staleness_warning,
+    cap_headroom, ingest_bounces, ingest_replies, next_fire_moment, staleness_warning as _runner_staleness_warning,
 )
 from slap.tracking import append_event
 
@@ -74,28 +73,26 @@ def _current_stage(conn, recipient: str):
 
 
 def sync_reports(conn, imap_config) -> dict:
-    """Poll IMAP for new replies and record them, returning a summary in the
-    same shape the dashboard/cache have always consumed. This is the SMTP
-    replacement for the old per-campaign GMass reports sweep: replies now come
-    from slap.runner.ingest_replies (matching an inbound reply's In-Reply-To/
-    References against our sent Message-IDs), and clicks/bounces have no free
-    SMTP equivalent — their counts are always 0 now. Historical click/bounce
-    events still render in their widgets; nothing new is ingested.
-
-    An IMAP failure is surfaced in `errors` (not raised) so the on-open poll
-    degrades to "nothing new" with a visible reason, exactly as a GMass
-    auth/schema error used to (see get_gmass_dependent_data's header banner)."""
+    """Poll IMAP for new replies and delivery-failure bounces and record them
+    (slap.runner.ingest_replies / ingest_bounces), returning a summary in the
+    shape the frontend's SyncResult expects. Clicks are not tracked under SMTP,
+    so `new_clicks` is always 0. An IMAP failure is surfaced in `errors`
+    (not raised)."""
     errors = []
-    new_replies = 0
+    new_replies = new_bounces = 0
     try:
         new_replies = ingest_replies(conn, imap_config)
+    except ImapError as e:
+        errors.append(str(e))
+    try:
+        new_bounces = ingest_bounces(conn, imap_config)
     except ImapError as e:
         errors.append(str(e))
     return {
         "synced_at": datetime.now(timezone.utc),
         "new_replies": new_replies,
         "new_clicks": 0,
-        "new_bounces": 0,
+        "new_bounces": new_bounces,
         "errors": errors,
     }
 
@@ -177,16 +174,10 @@ def this_week(conn, *, today: date = None) -> dict:
 
 def _count_by_stage(conn, event_type: str) -> dict:
     """Keyed by STRING stage number, not int — an iron-audit BLOCKER fix.
-    engagement_intelligence()'s output is cached in Redis via JSON, and
-    JSON object keys are always strings; a dict keyed by Python ints
-    (`{0: 5}`) silently comes back as `{"0": 5}` after a round-trip, and
-    `{"0": 5}.get(0, 0)` (an int lookup, what the template used to do)
-    returns 0 — a real, deterministic, SILENT bug that zeroed out these two
-    panels on every cache hit (the DOMINANT case — a fresh cache is served
-    for ~59 of every 60 minutes). Returning string keys here directly,
-    matching the template's now-also-fixed string lookup, means the live
-    and JSON-round-tripped versions of this dict are IDENTICAL from the
-    start — no discrepancy to accidentally reintroduce later."""
+    engagement_intelligence()'s output is served as JSON, and JSON object keys
+    are always strings; keying by string here keeps the Python and JSON
+    versions identical (an int-keyed dict silently stringifies in transit and
+    then `.get(0)` returns 0)."""
     rows = conn.execute(
         "SELECT stage, COUNT(*) AS c FROM events WHERE type = ? GROUP BY stage", (event_type,)
     ).fetchall()
@@ -672,8 +663,7 @@ def _warm_but_silent_hidden_recipients(conn) -> set:
 
 
 def visible_warm_but_silent(conn, rows: list) -> list:
-    """`rows` (warm_but_silent()'s output, possibly served from the hourly
-    Redis cache) minus whichever recipients are currently hidden. Takes the
+    """`rows` (warm_but_silent()'s output) minus whichever recipients are currently hidden. Takes the
     already-computed rows rather than recomputing them so hide/unhide stays
     instant even though the underlying click/reply data can be up to an hour
     stale — hidden-state itself is never cached, it's read fresh every
@@ -1835,167 +1825,28 @@ def filter_reachouts(rows: list, filters: dict) -> list:
     return result
 
 
-# --- Redis-backed cache for the GMass-dependent widgets (post-launch) ------
+# --- engagement widgets (computed live from SQLite) -----------------------
 #
-# Only these four widgets depend on GMass report data at all (confirmed by
-# reading this module, not assumed from names): engagement_intelligence(),
-# warm_but_silent(), bounces(), actionable_replies(). Every other widget
-# (today_strip/this_week, next_drain, todays_runs, pipeline,
-# companies_contacted) is already a pure SQLite read that never called
-# GMass either before or after this feature — create_app()'s "/" route
-# keeps computing them directly, every load, completely untouched.
-#
-# "Metrics" (today_strip/this_week) is a genuine edge case worth naming
-# explicitly: replies_today/clicks_today count reply/click EVENTS, which
-# ARE populated by sync_reports() — so their freshness does depend on when
-# a sync last ran, same as the four cached widgets. But today_strip()/
-# this_week() don't call GMass themselves (they only read `events`), and
-# this dependency already existed before this feature (their numbers were
-# always only as fresh as the last sync_reports() call, on-open or
-# otherwise) — so nothing about this feature changes their behavior one
-# way or the other. Left uncached, computed fresh from SQLite every load,
-# same as every other genuinely local-only widget.
+# Four widgets read engagement data: engagement_intelligence(), warm_but_silent(),
+# bounces(), actionable_replies(). They are pure SQLite reads; replies/bounces
+# are ingested separately by `slap.py sync` / POST /api/refresh / the drain.
 
-def compute_gmass_dependent_data(conn, imap_config, consumer_domains: set) -> dict:
-    """The one place that computes everything the dashboard's four
-    engagement widgets need: runs sync_reports() (now an IMAP reply poll —
-    writes new `reply` events; clicks/bounces are no longer ingested under
-    SMTP), then computes engagement_intelligence()/warm_but_silent()/
-    bounces()/actionable_replies() fresh from the now-updated SQLite. Both the
-    hourly `slap.py sync` job and the dashboard's on-open fallback call this
-    exact function via gmass_cache.refresh_with_lock() — never two independent
-    implementations of "go get fresh reply data." (The `gmass`/`gmass_*`
-    naming is retained for now to limit the migration's blast radius; the
-    Redis cache module is transport-agnostic.)
-
-    Fully JSON-serializable (no datetime/dataclass objects) so it can be
-    written straight into Redis. Renders identically whether it's used
-    live or read back from a JSON round-trip: a Jinja template's `.attr`
-    access on a plain dict falls back to item access, so
-    `{{ r.dedup_context.hard_warning }}` works the same either way
-    (verified directly, not assumed)."""
-    sync_result = sync_reports(conn, imap_config)
+def engagement_data(conn, consumer_domains: set, synced_at=None) -> dict:
+    """Everything the four engagement widgets need, computed live. The JSON
+    shape is the frontend contract: `sync_result` carries the last poll this
+    process ran (None until one has), `cache_status` is always 'fresh' because
+    nothing is cached any more, `cached_at` is the compute time."""
     replies = actionable_replies(conn, consumer_domains)
     return {
         "cached_at": datetime.now(timezone.utc).isoformat(),
-        "sync_result": {
-            "synced_at": sync_result["synced_at"].isoformat(),
-            "new_replies": sync_result["new_replies"],
-            "new_clicks": sync_result["new_clicks"],
-            "new_bounces": sync_result["new_bounces"],
-            "errors": sync_result["errors"],
-        },
+        "cache_status": "fresh",
+        "sync_result": synced_at or {"synced_at": None, "new_replies": 0, "new_clicks": 0,
+                                     "new_bounces": 0, "errors": []},
         "engagement": engagement_intelligence(conn),
         "warm_but_silent": warm_but_silent(conn),
         "bounces": bounces(conn),
         "replies": [{**r, "dedup_context": dataclasses.asdict(r["dedup_context"])} for r in replies],
     }
-
-
-def _empty_gmass_data() -> dict:
-    """Honest empty state for a narrow bootstrap edge case (see
-    get_gmass_dependent_data): no cache has EVER been written yet, and
-    another process already holds the refresh lock. Matches this
-    dashboard's existing philosophy of an honest empty widget over a
-    guessed/fabricated one — for exactly one page load, until the
-    in-progress refresh completes and populates the cache for real."""
-    return {
-        "cached_at": None,
-        "sync_result": {"synced_at": None, "new_replies": 0, "new_clicks": 0, "new_bounces": 0, "errors": []},
-        "engagement": {
-            "reply_rate_by_persona": {}, "reply_rate_by_campaign": {},
-            "reply_by_stage": {}, "click_by_stage": {},
-            "time_to_first_reply": {"same_day": 0, "1_2_days": 0, "3_7_days": 0, "8_plus_days": 0},
-            "has_data": False,
-        },
-        "warm_but_silent": [],
-        "bounces": [],
-        "replies": [],
-    }
-
-
-def _background_refresh(db_path: Path, imap_config: str, consumer_domains: set, redis_client) -> None:
-    """Runs the SAME refresh_with_lock()/compute_gmass_dependent_data() path
-    the hourly `slap.py sync` job uses, but on a daemon thread spawned from
-    a dashboard request — see get_gmass_dependent_data's docstring for why
-    the request itself no longer waits on this.
-
-    Opens its OWN sqlite connection rather than reusing the request's
-    `g.db_conn`: sqlite3 connections default to `check_same_thread=True`
-    (unusable from this thread), and even setting that aside,
-    `teardown_appcontext` closes the request's connection as soon as that
-    request's response finishes sending — almost certainly before a
-    multi-second-to-multi-minute GMass sweep completes. `tracking.connect()`
-    (not a bare `sqlite3.connect()`) mirrors exactly what `slap.py`'s
-    `cmd_sync` already does with its own independent connection — reusing
-    an existing pattern, not inventing one.
-
-    Exceptions are caught and printed rather than left to crash silently on
-    a background thread with no other visible failure surface — the
-    request path that used to run this synchronously would have surfaced a
-    failure as a loud request error; this preserves that visibility."""
-    conn = tracking.connect(db_path)
-    try:
-        def do_refresh():
-            return compute_gmass_dependent_data(conn, imap_config, consumer_domains)
-        gmass_cache.refresh_with_lock(redis_client, do_refresh)
-    except Exception as e:
-        display.error(f"slap dashboard: background GMass refresh failed: {e}")
-    finally:
-        conn.close()
-
-
-def _spawn_background_refresh(db_path: Path, imap_config: str, consumer_domains: set, redis_client) -> None:
-    threading.Thread(
-        target=_background_refresh, args=(db_path, imap_config, consumer_domains, redis_client), daemon=True,
-    ).start()
-
-
-def get_gmass_dependent_data(imap_config: str, consumer_domains: set, redis_client, db_path: Path) -> dict:
-    """Orchestrates the dashboard's four GMass-dependent widgets against the
-    Redis cache refreshed hourly by `slap.py sync` (slap/gmass_cache.py).
-    Never blocks the request on a live GMass poll — a stale/missing/absent
-    cache renders whatever's available immediately and heals itself on a
-    background thread, never in the request's own critical path.
-
-    - Fresh cache hit: zero GMass calls, zero SQLite recomputation for
-      these four widgets — returns the cached blob directly.
-    - Stale or missing cache: spawns a background refresh via
-      gmass_cache.refresh_with_lock() (the SAME shared, fenced lock both
-      `slap.py sync` and this path have always used — safe even if several
-      requests land in the stale window and each spawns its own attempt,
-      since only one actually runs the sweep) and immediately renders the
-      last-known cached data (or an honest empty state if there's none
-      yet), tagged so the template can show a "may be stale, refreshing"
-      indicator. The request never waits to find out whether ITS spawned
-      thread won the lock or another one already had — that distinction
-      no longer matters once nothing blocks on the outcome either way.
-    - Redis unreachable at read time: does NOT auto-trigger anything — a
-      refresh lock is itself a Redis operation, so there is no way to
-      coordinate concurrent attempts while Redis is down. An earlier
-      version of this function called the live-poll refresh directly in
-      this branch, which meant a Redis outage with more than one
-      concurrent dashboard load could fire multiple simultaneous,
-      *uncoordinated* GMass sweeps — worse than the stale-cache case, which
-      can only ever have one attempt actually run per refresh window.
-      Renders an honest empty state instead; self-heals via the manual
-      "Refresh now" action once Redis is back, or the next hourly tick.
-
-    Every returned dict carries `cache_status` ('fresh' | 'stale_refreshing'
-    | 'redis_unavailable') for the template."""
-    try:
-        cached = gmass_cache.read_cache(redis_client)
-    except gmass_cache.RedisUnavailable:
-        return {**_empty_gmass_data(), "cache_status": "redis_unavailable"}
-
-    if cached is not None and gmass_cache.is_fresh(cached):
-        return {**cached, "cache_status": "fresh"}
-
-    _spawn_background_refresh(db_path, imap_config, consumer_domains, redis_client)
-
-    if cached is not None:
-        return {**cached, "cache_status": "stale_refreshing"}
-    return {**_empty_gmass_data(), "cache_status": "stale_refreshing"}
 
 
 def _to_local(value) -> str:
@@ -2241,14 +2092,11 @@ def read_log_tail(path: Path, *, n_lines: int = 200) -> list:
 
 
 def create_app(db_path: Path, global_config, consumer_domains: set, imap_config: str, *,
-                redis_client=None, log_dir: Path = None) -> Flask:
+                log_dir: Path = None) -> Flask:
     """§8: reads SQLite, renders read-only panels except the single write
-    action (reply tagging). The four GMass-dependent widgets (engagement
-    intelligence, warm-but-silent, bounces, replies-needing-triage) are
-    served from the Redis cache slap.py's `sync` command refreshes hourly,
-    with an on-open fallback if that cache is stale/missing/unreachable —
-    see get_gmass_dependent_data's own docstring. Every other panel is an
-    unchanged, direct SQLite read, exactly as before this feature.
+    action (reply tagging). Every panel, including the four engagement
+    widgets (engagement_data), is a direct SQLite read; replies/bounces are
+    ingested by `slap.py sync`, the drain, or POST /api/refresh.
 
     Takes a `db_path`, not an open connection: Flask's dev server (and any
     real WSGI server) dispatches each request on its own thread, and
@@ -2260,23 +2108,12 @@ def create_app(db_path: Path, global_config, consumer_domains: set, imap_config:
     own connection (cached on Flask's per-request `g`) and closes it via
     `teardown_appcontext`, the standard Flask SQLite pattern.
 
-    `redis_client` defaults to None and is resolved to a real client (built
-    from `global_config.redis_url`) inside this function's own body, not as
-    a bound default parameter — unlike a sqlite3 connection, ONE redis.Redis
-    client is the correct, thread-safe, connection-pooling way to use it
-    across every request (see slap.gmass_cache.redis_client_from_url), so
-    it's built once here rather than per-request like get_conn() above.
-
     `log_dir` (Logs page) defaults to `db_path.parent` — `runner.log`/
     `sync.log`/their `.err` twins are always written as siblings of
     `slap.db` (both derived from the same "wherever this is run from"
     convention, see slap/launchd.py), so no caller needs to pass this
     explicitly; tests override it to point at their own tmp_path."""
     app = Flask(__name__)  # serves the React SPA (STATIC_DIST) + the /api/* JSON layer
-    redis_client = redis_client if redis_client is not None else gmass_cache.redis_client_from_url(
-        global_config.redis_url
-    )
-    app.redis_client = redis_client  # exposed as a plain attribute so tests can inspect/seed cache state
     log_dir = log_dir if log_dir is not None else db_path.parent
 
     def get_conn():
@@ -2321,7 +2158,7 @@ def create_app(db_path: Path, global_config, consumer_domains: set, imap_config:
     from slap.api import register_api
     register_api(
         app, get_conn=get_conn, db_path=db_path, global_config=global_config,
-        consumer_domains=consumer_domains, imap_config=imap_config, redis_client=redis_client, log_dir=log_dir,
+        consumer_domains=consumer_domains, imap_config=imap_config, log_dir=log_dir,
     )
 
     return app
