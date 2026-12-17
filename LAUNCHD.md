@@ -1,211 +1,144 @@
-# launchd setup for the unattended runner (Build Order step 9)
+# Scheduling the runner with launchd
 
-`slap.py runner` is what fires the queue unattended. It's meant to be triggered by
-**macOS launchd**, not cron — see SLAP_BUILD_PROMPT.md §10: plain cron does **not**
-catch up if the Mac was asleep at the scheduled time; a launchd `StartCalendarInterval`
-LaunchAgent does.
+`slap.py runner` sends the queue unattended: initial emails, then follow-ups, after checking
+IMAP for replies and bounces. macOS launchd starts it.
 
-## Configurable scheduler days (`schedule.active_days`)
+## Why launchd and not cron
 
-`config.yaml`'s `schedule.active_days` lists which weekdays the unattended runner is
-allowed to drain, e.g.:
-
-```yaml
-schedule:
-  active_days: [mon, tue, wed, thu, fri] # skip weekends
-```
-
-This is enforced in **two places**, so it stays correct even if they ever drift out of
-sync:
-
-1. **The generated plist** (`python slap.py plist`) emits one `StartCalendarInterval`
-   entry per active day — launchd simply never invokes the runner on an inactive day.
-2. **The runner itself** (`runner.is_active_day()`) re-checks `active_days` at drain time
-   and exits without draining if today isn't listed, even if it somehow got invoked
-   anyway. This does *not* apply to a manual `send --now` — that's an explicit human
-   action, never silently skipped by a scheduling preference.
-
-**Note the asymmetry**: the runner-side guard only protects against the plist being
-*too permissive* (still has a Weekday entry for a day you've since removed from
-`active_days`). If you *add* a day to `active_days`, the plist has no entry for it until
-you regenerate and reload — the runner is never even invoked that day. **Always
-regenerate + reload after changing `active_days` or `fire_window_start`** (see below).
+Cron skips a job if the Mac was asleep at the scheduled time. A launchd LaunchAgent with
+`StartCalendarInterval` runs the job as soon as the Mac wakes. A laptop that sleeps overnight
+still sends in the morning.
 
 ## Install
 
-1. Generate the plist from your current `config.yaml` and copy it into place:
-
-   ```
-   python slap.py plist > ~/Library/LaunchAgents/com.slap.runner.plist
-   ```
-
-   No manual path-editing needed — the generator fills in the Python interpreter that
-   ran it, the absolute repo path, and one `StartCalendarInterval` entry per
-   `schedule.active_days` day, all anchored at `schedule.fire_window_start`.
-   `com.slap.runner.plist.example` (repo root) shows the resulting shape for reference
-   only — it's not meant to be hand-copied anymore.
-
-2. Load it:
-
-   ```
-   launchctl load ~/Library/LaunchAgents/com.slap.runner.plist
-   ```
-
-3. **Any time `config.yaml`'s `schedule.active_days` or `fire_window_start` changes**,
-   regenerate and reload:
-
-   ```
-   python slap.py plist > ~/Library/LaunchAgents/com.slap.runner.plist
-   launchctl unload ~/Library/LaunchAgents/com.slap.runner.plist
-   launchctl load ~/Library/LaunchAgents/com.slap.runner.plist
-   ```
-
-## The hourly cache-sync job (post-launch feature)
-
-`slap.py sync` refreshes the dashboard's Redis-backed cache of GMass reply/click/bounce
-data (see CONTROL_SHEET.md) — a separate, simpler launchd job from the runner above: a
-plain hourly interval, no active-days restriction, no fire-window randomization (there's
-no send-volume/deliverability reason to ever skip an hour of refreshing a read-only
-cache). Requires Redis running locally — `python slap.py doctor` reports whether it's
-reachable; this app never installs or starts Redis itself ("check, don't install").
-
-Install alongside the runner's own plist, same pattern:
+Run these from the repo root, with the venv's Python so the plist points at it.
 
 ```
-python slap.py plist --job sync > ~/Library/LaunchAgents/com.slap.sync.plist
+.venv/bin/python slap.py plist > ~/Library/LaunchAgents/com.slap.runner.plist
+launchctl load ~/Library/LaunchAgents/com.slap.runner.plist
+```
+
+`slap.py plist` writes the interpreter path, the repo path, and one `StartCalendarInterval`
+entry per day in `schedule.active_days`, each at the hour and minute of
+`schedule.fire_window_start`. Logs go to `runner.log` and `runner.err.log` in the repo.
+`com.slap.runner.plist.example` shows the shape for reference. Do not copy it by hand.
+
+After you change `schedule.active_days` or `schedule.fire_window_start` in `config.yaml`,
+regenerate and reload:
+
+```
+.venv/bin/python slap.py plist > ~/Library/LaunchAgents/com.slap.runner.plist
+launchctl unload ~/Library/LaunchAgents/com.slap.runner.plist
+launchctl load ~/Library/LaunchAgents/com.slap.runner.plist
+```
+
+## What happens at fire time
+
+1. launchd starts `slap.py runner` at `fire_window_start` on an active day, or on wake if the
+   Mac was asleep then.
+2. The runner checks `active_days` itself and exits without sending if today is not listed.
+3. It picks a random moment between `fire_window_start` and `fire_window_end` (default
+   `09:00` to `09:15`, local time) and sleeps until then. If that moment has passed, it
+   continues at once.
+4. It runs the preflight checks (retrying up to `drain_retries` times), then polls IMAP for
+   replies and bounces, then sends what is due: queued initial emails, due follow-ups, OOO
+   resends and reminders. It waits `send_delay_min` to `send_delay_max` seconds between emails
+   and stops at `daily_cap`. The rest stays queued.
+5. If the reply poll fails, that run sends no follow-ups. Initial emails and reminders still go.
+
+`active_days` is checked in two places. The plist only has entries for listed days. The runner
+re-checks at run time. The second check covers a plist that lists a day you removed. It does
+not cover a day you added: the plist has no entry for it until you regenerate and reload. A
+manual `send --now` ignores `active_days`.
+
+## Optional hourly sync
+
+`slap.py sync` polls IMAP for replies and bounces and records them. It sends nothing. The
+runner already polls before each send, so this job only keeps the dashboard current between
+runs. It runs every hour on any day.
+
+```
+.venv/bin/python slap.py plist --job sync > ~/Library/LaunchAgents/com.slap.sync.plist
 launchctl load ~/Library/LaunchAgents/com.slap.sync.plist
 ```
 
-Logs land at `sync.log`/`sync.err.log`. If Redis isn't running, `sync` fails loud (fast —
-a short connect timeout, not a hang) and the queue/dashboard are unaffected either way:
-the dashboard's on-open fallback still works without this job ever running at all, just
-by polling GMass live whenever the cache turns out to be stale — this job only exists to
-make that the *uncommon* case instead of the *every* case.
+Logs go to `sync.log` and `sync.err.log`.
 
-## How the timing works
+## One-time wake test
 
-- Each `StartCalendarInterval` array entry fires at a **fixed anchor time** (the
-  template's `Hour`/`Minute`, taken from `fire_window_start`) on its one active weekday —
-  this is what gives the wake-catch-up guarantee: if the Mac is asleep at that time on an
-  active day, launchd runs the job as soon as it wakes.
-- `slap.py runner` itself then rolls a **random moment** within
-  `schedule.fire_window_start`–`fire_window_end` (`config.yaml`, default `09:00`–`09:15`)
-  and sleeps until it — or, if that moment has already passed (e.g. the Mac woke up at
-  09:20), fires **immediately** rather than waiting for tomorrow.
-- Before any of that, `runner.is_active_day()` checks `config.yaml`'s current
-  `active_days` and exits immediately (no drain, no queue touched) if today isn't listed.
-- Logs land at `runner.log`/`runner.err.log` (paths set in the plist) — check these
-  first if a scheduled run doesn't seem to have happened.
+launchd's catch-up on wake only shows on real hardware. Test it once after installing.
 
-## One-time manual test checklist (this behavior can't be unit-tested)
+1. In `config.yaml`, set `fire_window_start` and `fire_window_end` to a one-minute window about
+   two minutes from now. Make sure today is in `active_days`.
+2. Regenerate and reload the plist (above).
+3. Put the Mac to sleep before that minute.
+4. Wake it after the minute has passed.
+5. Within seconds, `runner.log` should show a new run at wake time.
+6. The event log should show a `run_started` and a `run_completed` event with the wake time. Use
+   the dashboard's Logs page or query `slap.db`. A `run_started` followed by `run_failed` means
+   launchd fired correctly and the preflight failed. The `run_failed` event's `meta.error`
+   names the check, or run `slap.py doctor`. The queue is untouched.
+7. Restore your real window and `active_days`, then regenerate and reload.
 
-launchd's actual sleep/wake catch-up behavior only happens on real hardware — do this
-once after installing, to prove it actually works on your Mac:
+If nothing ran, check: the plist is stale after a config change, today is not in
+`active_days`, or the interpreter path in the plist is not this repo's `.venv`.
 
-1. In `config.yaml`, temporarily set `schedule.fire_window_start`/`fire_window_end` to a
-   ~1-minute window starting ~2 minutes from now (e.g. if it's 14:32, use `14:34`–`14:35`),
-   and make sure **today's weekday is in `active_days`** (add it temporarily if not).
-2. Regenerate and reload the plist (see step 3 above).
-3. Put the Mac to sleep (Apple menu → Sleep, or close the lid) **before** the scheduled
-   minute arrives.
-4. Wake the Mac **after** the scheduled minute has passed.
-5. Within a few seconds of waking, check `runner.log` — it should show a fresh
-   `runner` invocation with a timestamp at or shortly after wake, not at the original
-   scheduled minute (proving it ran *on wake*, not that it silently missed the window).
-6. Also check the dashboard / `slap.db` for a `run_started`/`run_completed` event pair
-   with a timestamp matching the wake time. If you instead see `run_started` followed by
-   a `run_failed` (no `run_completed`), the job *did* fire on wake correctly — that part
-   worked — but `doctor`'s preflight failed (see the `run_failed` event's `meta.error` for
-   which check, or just run `python slap.py doctor` by hand). The queue stays untouched
-   either way; it'll retry itself on the next scheduled fire.
-7. **Revert** `config.yaml`'s `fire_window_start`/`fire_window_end` (and `active_days`, if
-   you temporarily changed it) back to your real values, then regenerate + reload again.
+## Troubleshooting
 
-If the job does *not* fire on wake at all (no `run_started` event, nothing in the logs),
-common causes: the plist wasn't regenerated/reloaded after a `config.yaml` change,
-today's weekday isn't in `active_days`, or the Python interpreter path in the plist
-doesn't point at this repo's `.venv` (regenerate with `slap.py plist` run from inside that
-venv to fix this automatically).
+**The runner stopped firing.** The dashboard shows a warning when an active day's fire window
+has closed with no `run_started`, `run_completed` or `run_failed` event since. Check the job:
 
-## Troubleshooting: runner silently stops firing
-
-**Symptom:** the dashboard's staleness warning appears (or you just notice no new
-`run_started`/`run_completed` events for a while), `runner.log`/`runner.err.log` haven't
-grown, and:
-
-```bash
+```
 launchctl print gui/$(id -u)/com.slap.runner | grep -E "last exit|runs ="
 ```
 
-shows `last exit code = 78: EX_CONFIG`.
+`last exit code = 78: EX_CONFIG` with empty `runner.log` and `runner.err.log` means macOS
+refused to start the interpreter. Confirm it in the system log:
 
-**Diagnosis.** Check the unified log for the actual spawn attempt:
-
-```bash
+```
 /usr/bin/log show --predicate 'process == "launchd"' --last 24h | grep -i slap
 ```
 
-If you see `posix_spawn(.../.venv/bin/python), error 0x1 - Operation not permitted`
-followed by `exited due to exit(78)`, this is **not** a scheduling bug — launchd fired
-exactly on time, but macOS refused to even start the Python interpreter, before a single
-line of `slap.py` ever ran (which is also why `runner.log`/`runner.err.log` stay empty —
-they're only ever written *after* the interpreter starts).
+A line like `posix_spawn(.../.venv/bin/python), error 0x1 - Operation not permitted` is the cause
+below.
 
-**Root cause: TCC's Documents/Desktop/Downloads-folder protection.** If this repo lives
-inside `~/Documents`, `~/Desktop`, or `~/Downloads`, macOS's privacy layer requires a
-per-app grant to execute anything there. Interactive shells (Terminal, iTerm2) already
-have their own blanket grant for those folders, which is why running `slap.py runner` **by
-hand** always works even while this is broken — but `launchd`/`xpcproxy` has no such
-inherited trust. It relies on a much narrower grant tied to the *exact code-signing
-identity* of the interpreter binary. Homebrew's Python is only ad-hoc signed (no stable
-Team ID), so **that identity changes on every `brew reinstall`/`brew upgrade` of the
-Python formula**, silently invalidating the grant — and a headless launchd job has no way
-to trigger a fresh consent prompt to re-grant it. **Re-signing or reinstalling the
-interpreter does not fix this** — it mints a new identity that will eventually break the
-same way again (confirmed directly: reinstalling Python and rebuilding the venv did not
-resolve a real occurrence of this, verified via a live `launchctl kickstart` test that
-failed identically against the brand-new binary).
+**Cause: the repo is inside `~/Documents`, `~/Desktop` or `~/Downloads`.** macOS requires a
+per-app grant to run programs from those folders. Your terminal has one, so running the runner
+by hand works. A launchd job relies on a grant tied to the interpreter's code-signing
+identity. Homebrew's Python is only ad-hoc signed, so that identity changes on each
+`brew upgrade` or reinstall, and the headless job cannot ask for consent again. Reinstalling
+Python does not fix it.
 
-**Fix: move the whole repo out of the protected folder.** This is the only durable fix —
-anywhere outside `~/Documents`/`~/Desktop`/`~/Downloads` (e.g. `~/dev/slap`) sidesteps this
-TCC check entirely and permanently, regardless of future Python reinstalls.
+**Fix: move the repo out of the protected folders**, for example to `~/dev/slap`.
 
-```bash
-# 1. Unload the current agent so nothing fires mid-move
+```
 launchctl bootout gui/$(id -u)/com.slap.runner
-
-# 2. Move the repo (adjust the source path to wherever yours actually lives)
-mkdir -p ~/dev
-mv ~/Documents/github/slap ~/dev/slap
-
-# 3. If you have any linked git worktrees, repair their metadata — the paths are
-#    baked in as absolute and are now stale
+mkdir -p ~/dev && mv <old path>/slap ~/dev/slap
 cd ~/dev/slap
-git worktree list                          # lists every linked worktree
-git worktree repair <path-to-each-worktree>  # run once per linked worktree
-# and from inside each linked worktree itself:
-#   git worktree repair /Users/you/dev/slap
-
-# 4. Recreate the venv — it bakes in absolute paths (shebangs, pyvenv.cfg) and is not
-#    portable across a move
-python3.14 -m venv --clear .venv     # match whatever Python version you actually use
-./.venv/bin/pip install -r requirements.txt
-
-# 5. Regenerate the plist with the new path and load it
-./.venv/bin/python slap.py plist > ~/Library/LaunchAgents/com.slap.runner.plist
+git worktree list                              # if you have linked worktrees,
+git worktree repair <path-to-each-worktree>    # repair each one
+python3 -m venv --clear .venv                  # the venv bakes in absolute paths
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python slap.py plist > ~/Library/LaunchAgents/com.slap.runner.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.slap.runner.plist
-
-# 6. Verify — the real test is a launchd-triggered spawn, not a manual run
-./.venv/bin/python slap.py doctor            # should say "All checks passed"
-launchctl kickstart -k gui/$(id -u)/com.slap.runner
-/usr/bin/log show --predicate 'process == "launchd"' --last 2m | grep -i slap
-# should show "Successfully spawned python[...]" then "exited due to exit(0)" —
-# no posix_spawn error. Safe to run even with a live queue: if anything is actually
-# due, this triggers a real drain, so only run it once you're ready for that.
 ```
 
-If you want the old path to keep working out of habit (other aliases, editor bookmarks,
-etc.), you can symlink it back afterward (`ln -s ~/dev/slap ~/Documents/github/slap`) —
-but make sure the plist itself (step 5) is generated to point at the **real** `~/dev/slap`
-path, not the symlink. It's untested whether a plist that resolves through the old
-symlinked location would still escape the TCC check.
+Then check with a real launchd start. This drains anything due, so run it only when you are
+ready for that.
+
+```
+.venv/bin/python slap.py doctor
+launchctl kickstart -k gui/$(id -u)/com.slap.runner
+/usr/bin/log show --predicate 'process == "launchd"' --last 2m | grep -i slap
+```
+
+You want `Successfully spawned python` and then `exited due to exit(0)`. Generate the plist
+from the real path, not a symlink back to the old one.
+
+## Logs
+
+| File | Written by |
+|---|---|
+| `runner.log`, `runner.err.log` | the runner job: one line per email as it resolves, then a summary |
+| `sync.log`, `sync.err.log` | the sync job |
+| `events` table in `slap.db` | `run_started`, `run_completed`, `run_failed`, `sent`, `send_failed` (the dashboard's Logs page shows them) |

@@ -1,162 +1,182 @@
 # Changelog
 
-## Unreleased — Claude Code (MCP) front end, one application at a time
+Newest first. Dates are commit dates. There are no version numbers.
 
-Prep moves from pasting drops into `slap.py send` to Claude Code driving slap
-through an MCP server, one application at a time. The send engine (queue,
-runner, SMTP/IMAP, follow-ups, stop-on-reply) is unchanged.
+## 2026-11-19: Cleanup and MCP checks
 
-### The flow
+**Added**
 
-1. **Capture** (`slap_capture`): you paste a posting into Claude Code and name
-   the campaign, résumé and contact. Claude records the JD, role, company and
-   URL with them. Claude never picks these itself.
-2. **Drop** (`slap_save_drop`, the `slap` skill): Claude writes the campaign's
-   field values for that one application.
-3. **Apply** (in your browser): paste the form's questions and Claude answers
-   them from your profile (`slap_profile`: config.yaml `profile:` plus
-   answers.yaml), the JD and star.json. `slap_save_answer` keeps a reusable answer.
-4. **Applied** (`slap_applied`): once you say you submitted, Claude records
-   the résumé you uploaded and stages the reach-out to the contact it names
-   (`to`), as long as it has a drop and a contact. It's the only tool that
-   stages. Nothing is ever staged for a posting you didn't apply to, and a
-   posting is staged at most once.
+- `slap_save_drop` returns `checks`: warnings from `slap/dropcheck.py`. It flags a number not
+  found in `star.json`, its fixed facts or the job description, a banned phrase (an em dash,
+  AI-isms, plus the owner's personal patterns from the private rules file), an `experience_*`
+  bullet outside 15 to 30 words or without a number, and a money or hour figure without
+  "about". Warnings only.
+- The owner's personal writing rules (fixed facts, never-claim list, voice) live in a private
+  `slap-rules.yaml` next to `star.json`, outside this public repo. `slap_capture` and
+  `slap_application` return its `rules` as `writing_rules` once per chat, with the index; its
+  `banned` patterns join the drop checks. A missing file is reported, not fatal.
+- `slap_capture` and `slap_application` send the `star.json` index and the job description once
+  per chat (per MCP server process). `include_index=true` and `include_jd=true` send them again.
+- When an application has no résumé yet, those tools return `resume_suggestion`: a keyword count
+  against the résumés in `star.json`. The owner still chooses.
+- `slap_applied(followups=N)` queues only the first N follow-ups. `0` means the initial email only.
+- The `slap-onboard` Claude skill covers first-time setup and adding a campaign. The `slap`
+  skill was rewritten for the current tools.
 
-### Added
+**Removed** (each its own commit)
 
-- **`slap_mcp.py`** (stdio, `mcp` SDK 2.x), scoped to one application:
-  `slap_capture`, `slap_application`, `slap_save_drop`, `slap_applied`,
-  `slap_profile`, `slap_save_answer`, `slap_stars`. Register with
-  `claude mcp add --scope user slap -- <repo>/.venv/bin/python <repo>/slap_mcp.py`.
-  Keep `slap_applied` off the allowlist: its permission prompt, which names
-  the recipient, is your confirm.
-- **`skills/slap/SKILL.md`**: the workflow skill. Symlink it into `~/.claude/skills/slap`.
-- **Leads** (`slap/leads.py`): the recipientless `lead` event type,
-  `meta.stage` ∈ captured / details / drafted / applied. The "current
-  application" is the lead with the latest event.
-- **`slap/outreach.py`**: renders a lead's email from its campaign templates,
-  and stages it only when the lead is applied, the drop is complete and a
-  contact is set. It's idempotent and file-locked across MCP server processes,
-  and it refuses a résumé PDF edited since you applied, including when Applied
-  is recorded again.
-- **Local-only guard** on every dashboard route: a non-localhost `Host` (DNS
-  rebinding) or a foreign `Origin` (cross-site posts from any open tab) gets 403.
-- **Companies dashboard page**: one timeline per company, merging leads and
-  reach-outs (`GET /api/companies`, `GET /api/companies/<name>`).
-- **Config**: campaign field `hint:`; `resumes:` may be omitted (= all
-  `send_tags`); `references_dir` (star.json); `profile:`.
+- **Redis cache.** The dashboard computes engagement, warm-but-silent, bounces and replies live
+  from SQLite on each request. `POST /api/refresh` runs the IMAP reply and bounce poll and
+  returns the counts. `slap.py sync` runs the same poll. `doctor` no longer checks Redis. The
+  `redis_url` setting and the `redis` dependency are gone, and a leftover `redis:` block in
+  `config.yaml` is ignored.
+- **`slap.py init` and `slap.py onboard-campaign`.** Setup and new campaigns go through the
+  `slap-onboard` skill. `doctor`, `send`, `runner`, `sync` and `plist` are unchanged.
+- **The per-recipient LaTeX résumé path** (`slap/latex.py`, the compile loop, the one-page
+  check). Only static PDF résumés remain. **Breaking:** `campaign.yaml` replaces
+  `latex: {enabled, attachment_name}` with a top-level `attachment_name:`. A campaign that still
+  has a `latex:` key fails to load with a message saying so. Also removed: the LaTeX option of
+  `send custom` (the attachment menu is now pick, path or none), doctor's `xelatex` and `code`
+  checks, and the archive-reuse recovery in `bounced`. A queued recipient staged by the old path
+  now fails at send time.
+- **`prompt-store/`.** Its prompts are merged into the field hints of the `recruiter`,
+  `hiring-manager` and `founder` campaigns.
 
-### Removed
+**Docs**
 
-- **The Chrome extension** that briefly fronted this flow (capture panel, form
-  autofill, résumé attach, Applied button), along with its local API routes
-  (`/api/leads*`, `/api/check`, `/api/resumes*`, `/api/profile`,
-  `/api/answers`, `/api/campaign-options`), the `extension_id` config key, and
-  `slap.py plist --job dashboard`. The MCP server writes to slap.db directly,
-  so the dashboard no longer has to stay running.
+- `CLAUDE.md` rewritten for the MCP front end. CLI help text updated to drop GMass and LaTeX wording.
 
-## Unreleased — Transport migration: GMass API → local Gmail SMTP + IMAP
+## 2026-11-13
 
-`slap` no longer depends on the GMass API. It sends directly through the owner's
-Gmail over **SMTP** and detects replies (and bounces) over **IMAP**, using a
-single Gmail **App Password**. The GMass-stable version is preserved on the
-`old/gmass` branch; `master` is this migrated version.
+- `slap_stars` leaves out the generated `permutations` from `star.json`, which were about 75%
+  of the file.
+- Fixed a double blank line in an email when an optional field was empty: the blank line before
+  an empty stand-alone optional paragraph now goes with it.
+- Added the owner's voice rules, fixed facts and never-claim list to the `slap` skill.
 
-### Added
+## 2026-11-05 to 2026-11-07: Claude Code (MCP) becomes the front end
 
-- **`slap/smtp.py` — SMTP send client.** One atomic `send_message()` per
-  recipient over `smtp.gmail.com:587` (STARTTLS + App Password), replacing
-  GMass's two-call draft→campaign flow. Carries attachments and RFC822
-  `In-Reply-To`/`References` threading headers.
-- **App-owned follow-up cadence.** `slap.queue.due_for_followup` selects the
-  next due stage via `slap.stages.stage_fire_date`, and
-  `slap.runner._send_followup` sends it threaded into the recipient's
-  conversation — the app now fires stages 1–N itself instead of GMass firing
-  them server-side. `stages.py`'s fire-date math became an actual trigger.
-- **`slap/imap.py` — IMAP reply detection.** `poll_replies()` matches inbound
-  `In-Reply-To`/`References` against our sent `Message-ID`s.
-  `runner.ingest_replies` writes `reply` events; **`runner.drain` polls IMAP
-  before selecting follow-ups**, so stop-on-reply is enforced at *fire time* (a
-  recipient who replied since the last drain is never followed up), not only on
-  dashboard open.
-- **Bounce (DSN) detection.** `imap.poll_bounces` + `runner.ingest_bounces`
-  detect Gmail delivery-failure notifications (header-only: `multipart/report`
-  or a mailer-daemon `From`, with `X-Failed-Recipients` matched to one of our
-  recipients) and write a `bounce` event, flipping the recipient to
-  `status='bounced'`. Restores the "a hard bounce stops the sequence" behaviour
-  GMass's bounce report gave and plain SMTP otherwise loses (repeated sends to a
-  dead address waste cap and hurt sender reputation).
-- **`message_id` column** on `events` + `recipients` (SMTP threading +
-  reply/bounce match key), added by an additive, idempotent migration verified
-  against the live `slap.db` with zero row loss.
-- **`probes/smtp_selfsend.py` — guarded live smoke test.** Sends a real email to
-  an owner `+testmassN` self-address only (raises before any network call for
-  any other recipient); `poll-replies` confirms IMAP reply detection end to end.
+Prep moves from pasting drops into `slap.py send` to Claude Code driving slap through an MCP
+server, one application at a time. The send engine (queue, runner, SMTP and IMAP, follow-ups,
+stop on reply) is unchanged. On 11-05 the work first added a Chrome extension panel. On 11-07 it
+was removed and the MCP server took over its job.
 
-### Changed
+**Added**
 
-- **Credentials:** a single Gmail App Password in `.env` as `GMAIL_APP_PASSWORD`
-  covers both SMTP and IMAP, replacing `GMASS_API_KEY`. Create one at
-  <https://myaccount.google.com/apppasswords> (requires 2-Step Verification).
-- **`doctor`** now checks `GMAIL_APP_PASSWORD` instead of the GMass API key.
-- **Config:** the `gmass:` block in `config.yaml` is optional and unused
-  (`api_key_env`/`allowed_days`/`skip_holidays` survive only as defaulted,
-  inert fields). `python slap.py init` now asks for a Gmail App Password.
-- **Route renamed:** `POST /api/gmass/refresh` → **`POST /api/refresh`** (it now
-  escalates an IMAP reply poll, not a GMass poll). Frontend hook
-  `useGmassRefresh` → `useRefresh`. Rebuild the SPA bundle
-  (`npm --prefix slap/frontend run build`).
-- **Dashboard write actions** `tag_reply` / `stop_outreach` / `gate_linkedin`
-  (routes `/api/reply/<r>/tag`, `/api/reachouts/<r>/stop`,
-  `/api/reachouts/<r>/linkedin-replied`) no longer fire a GMass account-wide
-  unsubscribe — under SMTP the app owns the whole cadence, so the local event
-  alone halts it. These can no longer return `502` from a failed suppression
-  call.
-- **Threading key:** OOO resends, follow-ups, and reminds thread via the
-  recipient's `message_id` (`In-Reply-To`) instead of a GMass
-  `campaignIdToReplyTo`.
+- `slap_mcp.py` (stdio) with seven tools: `slap_capture`, `slap_application`, `slap_save_drop`,
+  `slap_applied`, `slap_profile`, `slap_save_answer`, `slap_stars`.
+- The flow: capture a posting, save a drop, apply in the browser, then `slap_applied`. Only
+  `slap_applied` queues, only for a posting the owner applied to, and at most once.
+- **Leads** (`slap/leads.py`): a recipientless `lead` event type with stages `captured`,
+  `details`, `drafted` and `applied`.
+- `slap/outreach.py`: renders a lead's email and queues it under a file lock, so two Claude
+  Code sessions cannot queue the same posting. It snapshots the applied résumé PDF and refuses
+  to queue if the file changed since the owner applied. It refuses a contact that already has
+  an unsent email.
+- Companies dashboard page: one timeline per company, merging leads and reach-outs.
+- The dashboard API refuses a non-localhost `Host` (DNS rebinding) and a foreign `Origin`
+  (cross-site posts). Both get 403.
+- Config: a campaign field `hint:`, `references_dir` (for `star.json`), a `profile:` section of
+  form answers, and an optional `resumes:` in `campaign.yaml` (omitted means all `send_tags`).
+  Answers saved through Claude go to `answers.yaml`.
+- `skills/slap/SKILL.md`, the workflow skill.
 
-### Fixed
+**Removed**
 
-- **`send --now` no longer sweeps the whole follow-up backlog.** Under GMass,
-  follow-ups fired server-side and were never in `drain`'s scope, so `--now`
-  only ever sent queued initials. The migration moved follow-up firing into
-  `drain` (`due_for_followup`), which `--now` shares — so `--now` started firing
-  the entire past-due cadence too (the surprising `[N/130]` sweep). `drain` now
-  takes `staged_only`; `send --now` passes it to fire **only currently-queued
-  initial sends** (and skip the IMAP poll), leaving the follow-up/OOO/remind
-  cadence to the unattended scheduled runner (`cmd_runner` / launchd), which
-  still drains the full due set.
-- **Pre-migration (GMass-era) recipients are excluded from `due_for_followup`.**
-  They have a `gmass_campaign_id` but no `message_id`, so a follow-up can't be
-  threaded to them; before this they were re-selected every drain and failed
-  with "no prior message_id to thread the follow-up into." `due_for_followup`
-  now requires `message_id IS NOT NULL`, leaving the GMass back-catalog untouched.
+- The Chrome extension, its local API routes, the `extension_id` setting and
+  `slap.py plist --job dashboard`. The MCP server writes to `slap.db` directly, so the dashboard
+  no longer has to stay running.
 
-### Removed
+**Changed**
 
-- `slap/gmass.py` (the GMass API client), `tests/test_gmass.py`, and the GMass
-  Phase-0 `probes/run.py`.
-- **Click tracking** and GMass-sourced bounce/block reports: no free SMTP
-  equivalent for clicks. The `click`/`bounce` event types and their dashboard
-  widgets remain for historical data; clicks are no longer ingested, and bounces
-  now come from IMAP DSN detection instead of GMass reports.
+- The IMAP scan fetches its window in one batched request instead of one per message.
+- Follow-up days count on the local calendar, not the UTC date of the first send.
 
-### Migration notes (for the owner)
+## 2026-09-22
 
-1. Rename `GMASS_API_KEY=` to `GMAIL_APP_PASSWORD=` in `.env` (and `.env.example`)
-   and set the real App Password.
-2. `python slap.py doctor` should then pass the credential check.
-3. Rebuild the dashboard bundle: `npm --prefix slap/frontend run build`.
-4. Verify the real path once with `python probes/smtp_selfsend.py send` → reply
-   from Gmail → `python probes/smtp_selfsend.py poll-replies`.
-5. Canary the first real batch small before scaling.
+- **Fixed** `send --now` sweeping the whole follow-up backlog. `drain` takes `staged_only`, and
+  `send --now` uses it to send only queued initial emails and skip the IMAP poll. The scheduled
+  runner still drains everything due.
+- **Fixed** pre-migration (GMass-era) recipients being selected for follow-ups on every drain.
+  They have no `message_id`, so a follow-up cannot thread to them. `due_for_followup` now
+  requires one.
 
-### Known trade-offs vs the GMass version
+## 2026-09-17 to 2026-09-18: GMass API replaced by Gmail SMTP and IMAP
 
-- No click tracking; Gmail's server-side auto-responder filtering is gone (an
-  auto-reply now conservatively *stops* the sequence — correct via the
-  dashboard's OOO-tagging).
-- Narrow at-least-once window on a crash between SMTP `250 OK` and the SQLite
-  `sent` commit (GMass's draft-reuse gave at-most-once).
-- Still capped at Gmail's ~500/day.
+slap stopped using the GMass API. It sends over Gmail SMTP and reads replies and bounces over
+IMAP, with one Gmail App Password. The GMass version is on the `old/gmass` branch.
+
+**Added**
+
+- `slap/smtp.py`: one `send_message()` per recipient over `smtp.gmail.com:587`, with
+  attachments and `In-Reply-To` and `References` headers.
+- App-owned follow-ups: `queue.due_for_followup` selects the next due stage and
+  `runner._send_followup` sends it threaded into the conversation. Before this, GMass fired the
+  stages from its servers.
+- `slap/imap.py`: `poll_replies` matches inbound `In-Reply-To` and `References` against the
+  `Message-ID`s slap sent. `runner.drain` polls before selecting follow-ups, so a recipient who
+  replied is never followed up. Follow-ups carry the full `References` chain (09-18).
+- Bounce detection: `imap.poll_bounces` reads Gmail delivery-failure notifications and writes a
+  `bounce` event, which stops the sequence.
+- A `message_id` column on `events` and `recipients`, added by an additive migration.
+- `probes/smtp_selfsend.py`: a guarded live test that sends only to the plus-tagged self-test
+  address.
+
+**Changed**
+
+- `GMAIL_APP_PASSWORD` in `.env` replaces `GMASS_API_KEY`. `doctor` checks it.
+- `POST /api/gmass/refresh` is now `POST /api/refresh` and runs an IMAP poll.
+- Reply tagging, Stop and the LinkedIn gate no longer call a GMass unsubscribe. The local event
+  alone halts the sequence.
+
+**Removed**
+
+- `slap/gmass.py` and its tests and probes.
+- Click tracking, which plain SMTP cannot do. The `click` event type stays for old rows.
+
+**Trade-offs**
+
+- No click tracking. An auto-reply now stops a sequence until the owner tags it OOO.
+- A narrow window remains between Gmail accepting a message and the `sent` event being saved.
+- Gmail's cap of about 500 sends a day still applies.
+
+## 2026-08
+
+- **08-20.** Added `slap/stages.py`, the cadence arithmetic in one place. The Reach-outs table
+  shows each recipient's stage and an estimate of the next send.
+- **08-12.** Résumés moved to a central `docs/` folder, chosen by `send_tags`. Campaigns list
+  the tags they offer under `resumes:`, and `send --resume TAG` forces one.
+- **08-11.** Unified `send`: a bare `slap.py send` reads each drop's `campaign :` line, so one
+  session can stage for any campaign. Added `doctor --prune-archive`, and fixed dangling
+  symlinks leaking in `RESUME_ARCHIVE_DIR`.
+- **08-07.** Fixed doubled paragraph spacing in follow-up emails.
+
+## 2026-07: dashboard and tools (GMass era)
+
+- **07-29.** The dashboard became a React single-page app served by Flask over a JSON API; the
+  Jinja pages were removed. Added `send custom`, saved follow-ups and `remind`, the
+  `interaction` event type (LinkedIn replied, followed up, remind), per-campaign colors, an
+  `editor` setting, and a Commands reference page.
+- **07-27.** Documented the macOS folder-protection outage in `LAUNCHD.md`.
+- **07-24.** A dashboard warning for a runner that silently stopped firing.
+- **07-17.** Per-recipient follow-up count at stage time and the `onboard-campaign` wizard
+  (removed 2026-11-19). A Logs page and live per-recipient runner output.
+- **07-15.** Multi-page dashboard. Stop outreach and reply tagging for active leads.
+- **07-13 to 07-14.** Reach-outs page batch: status chips, bounce fixing, hide, click detail.
+  Bounce and block reason text.
+- **07-11.** `template-reload`.
+- **07-10.** A Redis cache for dashboard data (removed 2026-11-19). Dashboard moved to port 5050
+  to avoid macOS AirPlay on 5000.
+- **07-08 to 07-09.** The all-campaigns Reach-outs page, résumé archive (`RESUME_ARCHIVE_DIR`),
+  manual OOO marking with a resume date, and the signature moved into `config.yaml`. Fixed bounces never appearing because the
+  dashboard did not poll GMass's `/blocks` endpoint.
+- **07-07.** An interactive installer (`slap.py init`, removed 2026-11-19).
+- **07-03.** Configurable `schedule.active_days`, `cleanup`, terminal colors, and fixes for
+  three blockers: a drop parser that matched labels but not keys, staged sends to
+  already-contacted recipients vanishing, and click tracking that never fired on plain text.
+
+## 2026-07-02: First build
+
+Phase 0 probes of the GMass API, then the 13-step build: project skeleton, config loader,
+template engine, event store, GMass client, dedup, the paste-and-compile résumé loop, queue and
+runner with launchd, OOO re-queue, dashboard and doctor preflight.
