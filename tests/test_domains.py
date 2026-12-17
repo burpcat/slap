@@ -1,5 +1,4 @@
-"""Domain/recipient dedup tests (Build Order step 7), per SLAP_BUILD_PROMPT.md
-§13 B: exact-recipient hard warn; non-consumer soft warn; gmail correctly
+"""Domain/recipient dedup tests (Build Order step 7): exact-recipient hard warn; non-consumer soft warn; gmail correctly
 skipped for soft warn; warning shows prior-contact context.
 """
 import pytest

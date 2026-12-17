@@ -1,4 +1,4 @@
-"""Localhost dashboard (Build Order step 11). See SLAP_BUILD_PROMPT.md §8.
+"""Localhost dashboard.
 
 sync_reports() is the on-open GMass poll: "Polls GMass reports on open
 (writes new click/reply/bounce/block events), then renders." Every
@@ -8,7 +8,7 @@ campaign_id this app has ever recorded, not a live "list my campaigns" call
 GMass doesn't offer.
 
 Dedup strategy per report type (none of clicks/bounces/blocks carry a stable
-GMass-issued ID in the verified schema, per CONTROL_SHEET.md):
+GMass-issued ID in the verified schema):
 - replies: GMass's own `replyId` (stable, verified in the swagger capture).
 - clicks: (url, clickTime) — a recipient clicking the identical link at the
   identical GMass-recorded timestamp twice is not realistically distinct.
@@ -17,8 +17,7 @@ Each already-recorded item's key is reconstructed from that event's own
 `meta` (written using the same field names), so re-polling never re-inserts
 the same real-world item as a second event.
 
-**Bounces vs. blocks (found via real usage — see CONTROL_SHEET.md's
-"missing second bounce" section for the full investigation)**: GMass
+**Bounces vs. blocks (found via real usage)**: GMass
 reports these as two entirely separate report categories —
 `/api/reports/{id}/bounces` and `/api/reports/{id}/blocks` — with their own
 reason/time field names (`bounceReason`/`bounceTime` vs.
@@ -590,8 +589,7 @@ def warm_but_silent(conn) -> list:
     """Recipients who clicked a link but have NOT replied — the highest-
     value signal on the dashboard (a click with no reply means the message
     landed and was read, just not answered yet). Depends entirely on the
-    click-tracking fix (see CONTROL_SHEET.md's post-launch click-tracking
-    section) — stays honestly empty until real click events exist. "Not
+    click-tracking fix — stays honestly empty until real click events exist. "Not
     replied" means no reply event ever, not just "not currently in a reply
     state" — once someone has replied at all they're no longer silent, even
     if a later OOO cycle reopened their sequence.
@@ -834,8 +832,8 @@ def next_drain(conn, global_config) -> dict:
 
 # --- Reach-outs: all-campaigns, filterable, read-only recipient table ------
 #
-# Post-launch page, not in the original Build Order. See CONTROL_SHEET.md for
-# the full set of findings from investigating the actual schema before
+# Post-launch page, not in the original Build Order. Findings from investigating
+# the actual schema before
 # designing this — the short version: "company"/"req_id" were never
 # persisted anywhere before this feature (see slap.queue.stage_recipient's
 # docstring for the new, additive `queued`-event-meta capture this depends
@@ -1556,7 +1554,7 @@ def reachouts_rows(conn, global_config=None) -> list:
       reliable for recipients staged after that capture shipped; blank/False
       for older ones, never guessed.
     - ooo_resume_date: ONLY set while status == 'ooo_requeued' — investigated
-      before building (see CONTROL_SHEET.md): status and reply_tag already
+      before building: status and reply_tag already
       correctly reflect an unconditional Mark-OOO with zero prior reply (both
       derive from the same `ooo_tagged` event regardless of any `reply`
       event's existence), so the actual gap was that the resume date itself
@@ -1660,8 +1658,7 @@ def reachouts_rows(conn, global_config=None) -> list:
 
         # Estimated cadence stage ("initial"/"stage1"/…) + next scheduled send
         # ("next shoot"). Both are BEST-EFFORT estimates: GMass fires
-        # follow-ups server-side with no read-back (see slap.stages /
-        # CONTROL_SHEET.md), so recipients.current_stage stays 0 for a
+        # follow-ups server-side with no read-back (see slap.stages), so recipients.current_stage stays 0 for a
         # normally-progressing recipient and we infer the stage from elapsed
         # calendar days vs the recipient's own recorded cadence. Surfaced only
         # for in-flight rows; a finished sequence (replied/bounced/stopped/
@@ -1890,8 +1887,7 @@ def recent_events(conn, *, limit: int = EVENTS_DEFAULT_LIMIT) -> list:
 
 def event_display(ev: dict) -> dict:
     """Human label/chip-color/one-line detail for a single `recent_events()`
-    row, derived from that event type's own `meta` shape (see CONTROL_SHEET.md
-    / the append_event call sites for what each type actually carries).
+    row, derived from that event type's own `meta` shape (see the append_event call sites for what each type actually carries).
     `chip` follows the same {critical, good, serious, neutral} vocabulary
     reachouts.html's _status_chip() already established — no new color
     scheme to learn. Never raises on an unexpected/missing meta key: a

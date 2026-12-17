@@ -14,7 +14,7 @@ Manual OOO pause (post-launch): tag_ooo() now takes a mandatory
 `resume_date` — the owner-chosen date this recipient is expected back,
 covering the case where the OOO notice arrived somewhere SLAP/GMass never
 saw at all (no detected `reply` to gate on). **This deliberately supersedes
-SLAP_BUILD_PROMPT.md §7's original "no special date parsing, no
+the original brief's "no special date parsing, no
 per-recipient scheduling" line for the OOO re-queue** — per explicit owner
 instruction for this specific feature (a manual, unconditional OOO mark
 with a real return date is fundamentally incompatible with that constraint;

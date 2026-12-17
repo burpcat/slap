@@ -22,7 +22,7 @@ follow-up sequence has run its course (rather than still being mid-flight on
 GMass's side) is: the recipient's full persona cadence window (sum of the
 cadence's stage-day offsets) has elapsed since first_sent_at with no reply.
 
-**Archive/cleanup tension (resolved as option (a), see CONTROL_SHEET.md):** a
+**Archive/cleanup tension:** a
 `RESUME_ARCHIVE_DIR` symlink (slap/archive.py) can point at a PDF this module
 would otherwise consider eligible for deletion — deleting it out from under
 the symlink would silently defeat the whole point of a durable archive. So

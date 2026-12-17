@@ -1,4 +1,4 @@
-"""Config loader tests (Build Order step 3), per SLAP_BUILD_PROMPT.md §13 B:
+"""Config loader tests (Build Order step 3):
 valid load; missing stage file for a defined cadence fails loud; initial.txt
 without Subject/blank-line fails loud; auto-discovery finds folders.
 """

@@ -1,4 +1,4 @@
-"""Runner tests (Build Order step 9), per SLAP_BUILD_PROMPT.md §13 B:
+"""Runner tests (Build Order step 9):
 runner drains; random fire-time lands in the window; 10-15s gap enforced;
 cap-aware leaves overflow queued; --now flushes; drain resilience (preflight
 failure -> retries -> run_failed, queue intact); idempotency (a failed SMTP

@@ -1,5 +1,5 @@
-"""Drop parser + template fill tests (Build Order step 4), per
-SLAP_BUILD_PROMPT.md §13 B: first-colon split; one-space strip; optional
+"""Drop parser + template fill tests (Build Order step 4):
+first-colon split; one-space strip; optional
 empty -> line dropped; the 'Req ID: 6900' colon-in-value case.
 """
 from slap.config import CampaignField

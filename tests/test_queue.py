@@ -1,4 +1,4 @@
-"""Queue staging tests (Build Order step 9), per SLAP_BUILD_PROMPT.md §13 B:
+"""Queue staging tests (Build Order step 9):
 send stages without firing. Also covers OOO re-queue tagging (step 10, §7).
 """
 import json

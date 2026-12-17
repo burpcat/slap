@@ -1,6 +1,6 @@
 """Config loading, validation, and campaign auto-discovery (Build Order step 3).
 
-See SLAP_BUILD_PROMPT.md §4 for the full schema and fail-loud rules. Validation
+Validation
 here covers the config's own internal correctness (schema, cross-references,
 required files present with the right shape) — not external system state like
 `attachment_file` presence, which is `doctor`'s job (§11, step 12).
@@ -194,7 +194,7 @@ def load_global_config(path: Path = CONFIG_PATH) -> GlobalConfig:
     if not path.exists():
         raise ConfigError(
             f"{path} not found. Copy config.yaml.example to {path} and fill in your "
-            f"sender details. See SLAP_BUILD_PROMPT.md §4 for the schema."
+            f"sender details."
         )
     raw = _load_yaml_mapping(path)
 

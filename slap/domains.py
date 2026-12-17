@@ -1,7 +1,7 @@
 """Domain / recipient dedup + the `domains` command (Build Order step 7).
 
 Derived live from `recipients` (which is itself a derived cache of `events`)
-— no new parallel store. See SLAP_BUILD_PROMPT.md §6.
+— no new parallel store.
 
 Known gap: the brief's example warning context includes "what role" a prior
 contact was for. Role/company/etc. are per-send drop-parsed field values,
@@ -28,7 +28,7 @@ def load_consumer_domains(path: Path = CONSUMER_DOMAINS_PATH) -> set:
     if not path.exists():
         raise DomainsError(
             f"{path} not found. This should be auto-seeded by `doctor` (Build Order "
-            f"step 12) — until then, seed it manually per SLAP_BUILD_PROMPT.md §6."
+            f"step 12) — until then, create it by hand, one domain per line."
         )
     return {line.strip().lower() for line in path.read_text().splitlines() if line.strip()}
 

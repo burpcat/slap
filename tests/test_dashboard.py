@@ -1,4 +1,4 @@
-"""Dashboard tests (Build Order step 11), per SLAP_BUILD_PROMPT.md §8:
+"""Dashboard tests (Build Order step 11):
 on-open poll writes new events; panels render from tracking data;
 reply-tag -> OOO -> re-queue fires a send-as-reply.
 """

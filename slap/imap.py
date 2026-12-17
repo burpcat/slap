@@ -8,7 +8,7 @@ and returns those whose `In-Reply-To`/`References` headers point at one of our
 own sent Message-IDs (slap.smtp records every send's Message-ID on its
 `sent`/`requeued`/`interaction` event).
 
-**CRITICAL (see CONTROL_SHEET.md / the migration plan): this poll must run
+**CRITICAL: this poll must run
 inside the runner's drain, BEFORE follow-ups are selected — not only on
 dashboard open.** The runner fires unattended (launchd) when no dashboard is
 open, so this poll is the ONLY thing that stops a follow-up going to someone

@@ -1,4 +1,4 @@
-"""Tracking store tests (Build Order step 5), per SLAP_BUILD_PROMPT.md §13 B:
+"""Tracking store tests (Build Order step 5):
 events append-only; cache updates on event; rebuild reproduces the cache
 identically from the log.
 """

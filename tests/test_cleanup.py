@@ -334,7 +334,7 @@ def test_find_cleanup_candidates_one_corrupt_manifest_does_not_abort_the_whole_s
 
 # --- find_cleanup_candidates x résumé archive: the archive/cleanup tension --
 #
-# Resolved as option (a) in CONTROL_SHEET.md: a PDF cleanup would otherwise
+# A PDF cleanup would otherwise
 # delete stays kept, not eligible, if a live RESUME_ARCHIVE_DIR symlink still
 # points at it — otherwise `cleanup` would silently defeat the whole point of
 # a durable archive.

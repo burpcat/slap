@@ -2,7 +2,7 @@
 follow-up fire" and "what stage is a recipient in."
 
 GMass fires follow-up stages 1..N server-side with no read-back API (see
-CONTROL_SHEET.md / runner.py's module docstring), so the app never records a
+runner.py's module docstring), so the app never records a
 per-stage `sent` event for GMass's own automatic follow-ups. Every "is a stage
 due / has it likely fired" question is therefore a best-effort ESTIMATE derived
 from `first_sent_at` + the recipient's own recorded `cadence` (day-deltas

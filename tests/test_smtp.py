@@ -2,8 +2,7 @@
 
 Replaces the GMass client tests for the send path. Genuine live verification of
 this production code (a real relayed self-send) lives in the guarded smoke-test
-under probes/, run manually against an owner +testmass address — see
-CONTROL_SHEET.md.
+under probes/, run manually against an owner +testmass address.
 """
 import pytest
 

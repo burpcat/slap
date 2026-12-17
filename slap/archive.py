@@ -136,7 +136,7 @@ def prune_broken_symlinks(archive_dir: Path | None) -> list:
 def resolve_live_targets(archive_dir: Path | None) -> set:
     """Resolved target paths of every currently-non-dangling symlink in
     `archive_dir`. Used by `slap.cleanup`'s delete guard (the archive/cleanup
-    tension, resolved as option (a) in CONTROL_SHEET.md): a PDF still
+    tension): a PDF still
     referenced by a live archive symlink is kept, not reclaimed, so `cleanup`
     can never silently defeat the archive."""
     if archive_dir is None or not archive_dir.is_dir():

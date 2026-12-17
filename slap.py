@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """slap.py - personal cold job-outreach CLI over Gmail SMTP + IMAP.
 
-See SLAP_BUILD_PROMPT.md for the full spec and CONTROL_SHEET.md for the
-current build state / package layout.
+See CLAUDE.md and ARCHITECTURE.md for the design and package layout.
 """
 import argparse
 import difflib
@@ -568,7 +567,7 @@ def _prep_one_recipient(conn, campaign, consumer_domains, values, recipient, arc
         print("Skipped.")
         return
 
-    # Résumé reuse (see CONTROL_SHEET.md).
+    # Résumé reuse.
     # Only offered on the domain SOFT warn (a different person at the same
     # company was already contacted) — never the hard warn (this exact
     # recipient already contacted), and only when the archive actually has

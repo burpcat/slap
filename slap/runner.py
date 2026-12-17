@@ -4,8 +4,7 @@ Split prep (interactive, `send`) from fire (unattended, this module) per
 §10. The runner is stateless — it asks the DB "what's queued and due?"
 (slap.queue.due_recipients) and drains. No separate queue store.
 
-Design decisions the brief leaves implicit (documented here and in
-CONTROL_SHEET.md):
+Design decisions the brief leaves implicit (documented here):
 
 - `drain_retries` applies to PREFLIGHT failures specifically, not per-email
   sends — §11 is explicit ("a preflight failure → retry per drain_retries,

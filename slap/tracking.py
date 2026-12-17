@@ -3,10 +3,8 @@
 One SQLite file, two tables. `events` is the only source of truth and is
 append-only — never updated, never deleted. `recipients` is a derived cache
 for fast current-state, fully rebuildable by replaying `events` (rebuild()).
-See SLAP_BUILD_PROMPT.md §5.
 
-Design decisions not fully pinned down by the brief (documented here and in
-CONTROL_SHEET.md, revisit when steps 6/9/10 wire in real callers):
+Design decisions not fully pinned down by the brief (documented here, revisit when steps 6/9/10 wire in real callers):
 
 - `run_started`/`run_completed`/`run_failed` describe a drain's own
   lifecycle, not one recipient — they're appended to `events` for the

@@ -1,4 +1,4 @@
-"""Doctor preflight tests (Build Order step 12), per SLAP_BUILD_PROMPT.md §11:
+"""Doctor preflight tests (Build Order step 12):
 GMAIL_APP_PASSWORD present; config sender fields set; SQLite reachable;
 consumer_domains.txt present (seeded if missing); attachment resolvable
 (each offered résumé PDF exists).

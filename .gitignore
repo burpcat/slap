@@ -52,8 +52,6 @@ marketing_dashboard_sample.html
 
 # Claude Code tooling/config and internal build docs — kept local, not committed
 .claude/
-CONTROL_SHEET.md
-SLAP_BUILD_PROMPT.md
 CLAUDE.md
 
 # retired prompt-store/ (old per-campaign prompt links, archived in legacy/); never commit leftovers

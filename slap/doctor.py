@@ -1,4 +1,4 @@
-"""Preflight checks (Build Order step 12). See SLAP_BUILD_PROMPT.md §11.
+"""Preflight checks.
 
 "Fail loud, check-don't-install" (CLAUDE.md): every check here verifies
 existing system/config state — none of them install or modify a system

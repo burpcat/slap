@@ -1,6 +1,6 @@
 """Drop parsing + local {{key}} template fill (Build Order step 4).
 
-See SLAP_BUILD_PROMPT.md §4 for the exact drop-parser and fill semantics,
+The drop-parser and fill semantics are
 preserved from the owner's prior tool. Templates are guaranteed by
 slap.config.load_campaign to reference only known field keys (that check
 lives there, once — see extract_placeholder_keys), so fill_template does not

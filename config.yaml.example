@@ -1,5 +1,5 @@
 # Copy to config.yaml and fill in your own sender details.
-# See SLAP_BUILD_PROMPT.md §4 for the full schema; slap/config.py enforces it.
+# slap/config.py enforces the schema and fails loud on anything missing.
 sender:
   from_email: everythingforgenius@gmail.com
   from_name: <Owner Name>
